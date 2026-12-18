@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from canvaslint import compare_ab, lint_text  # noqa: E402
+from canvaslint import compare_ab, lint_text, parse_fields  # noqa: E402
 
 GOOD = """\
 subject: a lighthouse keeper (weathered coat:1.2)
@@ -283,6 +283,63 @@ class TestCLI(unittest.TestCase):
         payload = json.loads(proc.stdout)
         self.assertFalse(payload["passed"])
         self.assertTrue(payload["issues"])
+
+
+
+DSL = """\
+frame(width=1024, height=1024)
+field subject: "a single cat" count=1 kind=living motion=static
+field action: "sitting and looking at the camera" motion=static
+field setting: "a quiet studio"
+field style: "soft photographic portrait"
+field lighting: "warm key light"
+object cat at(0.5, 0.55, 1.0) size=0.4 depth=mid
+palette warm_gray=#8A7F72:0.6 cream=#F2EAD8:0.4
+intent exaggeration=none
+"""
+
+
+class TestVerdictAndDsl(unittest.TestCase):
+    def test_verdict_shape_and_lint_unification(self):
+        result = lint_text("subject: x\n")
+        self.assertEqual(result["schema"], "verdict/1")
+        self.assertEqual(result["tool"], "canvaslint")
+        self.assertEqual(len(result["lint"]), len(result["issues"]))
+        for item, issue in zip(result["lint"], result["issues"]):
+            self.assertFalse(item["ok"])
+            self.assertEqual(item["rule"], issue["rule"])
+            self.assertEqual(item["severity"], issue["severity"])
+            self.assertEqual(item["detail"], issue["detail"])
+            self.assertEqual(item["line"], issue["line"])
+            self.assertIn(item["severity"],
+                          ("error", "warning", "note", "none"))
+        self.assertEqual(result["errors"],
+                         [i for i in result["lint"]
+                          if i["severity"] == "error"])
+        self.assertEqual(result["warnings"],
+                         [i for i in result["lint"]
+                          if i["severity"] == "warning"])
+        self.assertFalse(result["passed"])
+
+    def test_stillframe_dsl_five_fields_extracted(self):
+        fields, duplicates = parse_fields(DSL)
+        self.assertEqual(duplicates, [])
+        for name in ("subject", "action", "setting", "style", "lighting"):
+            self.assertIn(name, fields)
+        self.assertEqual(fields["subject"][0], "a single cat")
+        self.assertEqual(fields["width"], ("1024", 1))
+        self.assertEqual(fields["height"], ("1024", 1))
+        # No five-field issues; only the still-missing metadata rules fire.
+        result = lint_text(DSL)
+        self.assertNotIn("five_field_missing", rules(result))
+        self.assertNotIn("five_field_order", rules(result))
+
+    def test_stillframe_dsl_plus_label_metadata_passes(self):
+        text = DSL + ("negative: blurry\nmodel: m\nseed: 42\n"
+                      "sampler: euler_a\nsteps: 30\nguidance: 7.5\n")
+        result = lint_text(text)
+        self.assertTrue(result["passed"], result["issues"])
+        self.assertEqual(result["lint"], [])
 
 
 if __name__ == "__main__":

@@ -31,11 +31,26 @@ the label are tolerated. Canonical example::
 Aliases: ``negative_prompt`` -> ``negative``;
 ``guidance_scale`` / ``cfg_scale`` / ``cfg`` -> ``guidance``.
 
-Result shape (library and ``--json`` CLI output alike)::
+stillframe DSL input is also read: ``field subject: "..." count=1``
+lines supply the five fields (quoted text), and
+``frame(width=1024, height=1024)`` supplies width/height metadata.
+Label-format lines may be mixed in for the remaining metadata
+(model/seed/...); the metadata rules themselves are unchanged.
 
-    {"issues": [{"rule": str, "severity": "error"|"warning",
-                  "line": int | None, "detail": str}, ...],
-     "passed": bool}
+Result shape (library and ``--json`` CLI output alike) is the common
+verdict/1 shape plus the legacy ``issues`` list::
+
+    {"schema": "verdict/1", "tool": "canvaslint", "passed": bool,
+     "lint": [{"rule": str, "ok": False,
+               "severity": "error"|"warning"|"note"|"none",
+               "detail": str, "line": int | None}, ...],
+     "errors": [failed error lint], "warnings": [failed warning lint],
+     "issues": [{"rule": str, "severity": "error"|"warning",
+                  "line": int | None, "detail": str}, ...]}
+
+Severity values follow SARIF 2.1.0 ``level``
+(error|warning|note|none); "warn" is never emitted. ``issues`` is
+kept for backward compatibility; ``lint`` is the canonical form.
 
 ``passed`` is True when there are no ``error``-severity issues.
 Warnings are reported but do not fail the lint. CLI exit code is
@@ -77,6 +92,12 @@ ALIASES = {
 _LABEL_RE = re.compile(
     r"^\s*[-*]?\s*\*{0,2}([A-Za-z][A-Za-z0-9_-]*)\*{0,2}\s*:\s*(.*)$")
 
+# stillframe DSL: field <name>: "<text>" [key=value ...]
+_DSL_FIELD_RE = re.compile(
+    r'^\s*field\s+([A-Za-z][A-Za-z0-9_-]*)\s*:\s*"([^"]*)"')
+# stillframe DSL: frame(width=1024, height=1024)
+_DSL_FRAME_RE = re.compile(r"^\s*frame\s*\((.*)\)\s*$")
+
 # Parenthesised group containing a colon: candidate weight syntax
 # ``(term:1.2)``. Groups without a colon are plain parentheses.
 _PAREN_COLON_RE = re.compile(r"\(([^()]*)\)")
@@ -102,17 +123,31 @@ def parse_fields(text):
     """
     fields = {}
     duplicates = []
+
+    def put(label, value, lineno):
+        if label in fields:
+            duplicates.append((label, lineno))
+        else:
+            fields[label] = (value, lineno)
+
     for lineno, raw in enumerate(text.splitlines(), start=1):
+        m = _DSL_FIELD_RE.match(raw)
+        if m:  # stillframe DSL field line -> one of the five fields
+            put(m.group(1).lower().replace("-", "_"),
+                m.group(2).strip(), lineno)
+            continue
+        m = _DSL_FRAME_RE.match(raw)
+        if m:  # stillframe DSL frame(...) -> width/height metadata
+            for key, value in re.findall(
+                    r"(width|height)\s*=\s*([0-9]+)", m.group(1)):
+                put(key, value, lineno)
+            continue
         m = _LABEL_RE.match(raw)
         if not m:
             continue
         label = m.group(1).lower().replace("-", "_")
         label = ALIASES.get(label, label)
-        value = m.group(2).strip()
-        if label in fields:
-            duplicates.append((label, lineno))
-        else:
-            fields[label] = (value, lineno)
+        put(label, m.group(2).strip(), lineno)
     return fields, duplicates
 
 
@@ -266,6 +301,21 @@ def _check_total_score(text, issues):
                 "it into one number"))
 
 
+def _verdict(issues, passed, extra=None):
+    """Merge issues into the common verdict/1 shape (issues kept)."""
+    lint = [{"rule": i["rule"], "ok": False, "severity": i["severity"],
+             "detail": i["detail"], "line": i["line"]} for i in issues]
+    result = {"schema": "verdict/1", "tool": "canvaslint",
+              "passed": passed, "lint": lint,
+              "errors": [i for i in lint if i["severity"] == "error"],
+              "warnings": [i for i in lint
+                           if i["severity"] == "warning"],
+              "issues": issues}
+    if extra:
+        result.update(extra)
+    return result
+
+
 def lint_text(text):
     """Lint one prompt/spec declaration. Returns the result dict."""
     fields, duplicates = parse_fields(text)
@@ -282,7 +332,7 @@ def lint_text(text):
     _check_condition_conflict(fields, issues)
     _check_total_score(text, issues)
     passed = not any(i["severity"] == "error" for i in issues)
-    return {"issues": issues, "passed": passed}
+    return _verdict(issues, passed)
 
 
 def lint_file(path):
@@ -303,8 +353,7 @@ def compare_ab(a, b):
     Exactly one field may differ between the two runs; two or more
     changed fields make the comparison uninterpretable and fail the
     lint. Zero changed fields is a warning (nothing was tested).
-    Returns ``{"issues": [...], "passed": bool,
-    "changed_fields": [str, ...]}``.
+    Returns the verdict/1 shape plus ``changed_fields``.
     """
     keys = sorted(set(a) | set(b))
     changed = [k for k in keys
@@ -321,8 +370,7 @@ def compare_ab(a, b):
             "ab_single_variable", "warning", None,
             "A/B comparison changes no field; nothing is being tested"))
     passed = not any(i["severity"] == "error" for i in issues)
-    return {"issues": issues, "passed": passed,
-            "changed_fields": changed}
+    return _verdict(issues, passed, {"changed_fields": changed})
 
 
 def main(argv=None):

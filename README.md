@@ -26,7 +26,7 @@ CLI:
 
 ```sh
 python3 canvaslint.py <file>          # human-readable issues + PASS/FAIL
-python3 canvaslint.py <file> --json   # {"issues": [...], "passed": bool}
+python3 canvaslint.py <file> --json   # verdict/1 object (see Common schema)
 ```
 
 Exit code: `0` when the lint passes (warnings allowed), `1` when it
@@ -38,19 +38,22 @@ Library:
 from canvaslint import lint_text, lint_file, compare_ab
 
 result = lint_text(open("spec.txt").read())
-# {"issues": [{"rule": str, "severity": "error"|"warning",
-#              "line": int | None, "detail": str}, ...],
-#  "passed": bool}
+# verdict/1: {"schema", "tool", "passed", "lint", "errors", "warnings",
+#             "issues"}  (issues = legacy list, kept for compatibility)
 
 ab = compare_ab({"seed": 42, "steps": 30},
                 {"seed": 43, "steps": 40})
-# {"issues": [...], "passed": False,
-#  "changed_fields": ["seed", "steps"]}
+# verdict/1 + {"changed_fields": ["seed", "steps"]}
 ```
 
 ## Input format
 
-Plain text, one `label: value` per line. Labels are case-insensitive;
+Plain text, one `label: value` per line. stillframe DSL input is also
+read: `field subject: "..." count=1` lines supply the five fields and
+`frame(width=1024, height=1024)` supplies width/height; label lines may
+be mixed in for the remaining reproduction metadata (the metadata rules
+themselves are unchanged, so a bare DSL still reports missing
+model/seed/...). Labels are case-insensitive;
 leading `-`/`*` bullets and `**bold**` around the label are tolerated.
 Aliases: `negative_prompt` → `negative`;
 `guidance_scale` / `cfg_scale` / `cfg` → `guidance`.
@@ -134,6 +137,44 @@ PASS
 $ echo $?
 0
 ```
+
+## Common schema (verdict/1)
+
+stillframe, canvaslint, framecheck and choreo share one verdict schema:
+
+```json
+{"schema": "verdict/1", "tool": "canvaslint", "passed": false,
+ "lint": [{"rule": "five_field_missing", "ok": false, "severity": "error",
+           "detail": "...", "line": null}],
+ "errors": [{"rule": "five_field_missing", "ok": false, "severity": "error",
+             "detail": "...", "line": null}],
+ "warnings": [],
+ "issues": [{"rule": "five_field_missing", "severity": "error",
+             "line": null, "detail": "..."}]}
+```
+
+- `lint[]` items are `{rule, ok, severity, detail, line?}`; canvaslint
+  issues always have `ok: false` and keep their `line`. `severity` uses
+  only the SARIF 2.1.0 `level` vocabulary (`error|warning|note|none`);
+  `warn` is never emitted. `errors`/`warnings` are the failed lint items
+  split by severity. The legacy `issues` list is kept unchanged.
+- Tool-specific extra fields are allowed; the object is plain JSON,
+  shaped to ride in MCP `structuredContent` under an `outputSchema`.
+- Canonical palette (stillframe → framecheck):
+  `[{name?, hex: "#RRGGBB", share, colorspace}]`, CSS Color 4 hex
+  (sRGB). A name-only declaration is preserved without `hex`, with a
+  lint warning that hex is required to hand it to framecheck.
+  `colorspace` is a declared name string, default `srgb`; unknown stays
+  explicit `unknown`, never guessed.
+
+Sources:
+
+- Severity vocabulary: SARIF 2.1.0 `level` (`error|warning|note|none`) — https://docs.oasis-open.org/sarif/sarif/v2.1.0/sarif-v2.1.0.html
+- Verdict object shape: MCP `outputSchema` (JSON Schema 2020-12) + `structuredContent` object — https://modelcontextprotocol.io/specification/2025-06-18/server/tools , https://json-schema.org/draft/2020-12/schema
+- Palette hex: CSS Color 4 hex notation (sRGB) — https://www.w3.org/TR/css-color-4/#hex-notation
+- Colour space is declared by name string, never guessed; unknown stays explicit `unknown` (ASWF Color Interop ID, ACES AMF sidecar) — https://www.openworkflowgraph.org/color
+- Pin the OCIO config version; one identical config across tools is the single source of truth — https://divfx.tashitrieu.com/wiki/color-management/
+- Developer practice: ESLint JSON (ruleId/severity/line/message) alongside a SARIF formatter; the CI gate is the exit code — https://www.rushis.com/sarif-the-universal-translator-for-code-scanners/
 
 ## License
 
