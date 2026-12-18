@@ -39,7 +39,8 @@ from canvaslint import lint_text, lint_file, compare_ab
 
 result = lint_text(open("spec.txt").read())
 # verdict/1: {"schema", "tool", "passed", "lint", "errors", "warnings",
-#             "issues"}  (issues = legacy list, kept for compatibility)
+#             "issues", "trace_id", "content_hash", "skill_packs"}
+#             (issues = legacy list, kept for compatibility)
 
 ab = compare_ab({"seed": 42, "steps": 30},
                 {"seed": 43, "steps": 40})
@@ -73,6 +74,8 @@ guidance: 7.5
 width: 1024
 height: 1024
 condition_conflict: axes=pose, lighting
+trace_id: beat:lighthouse>shot:wide-1>dsl:keeper-v1
+skill_packs: choreo@0123456789abcdef0123456789abcdef01234567, swordskill@89abcdef0123456789abcdef0123456789abcdef
 ```
 
 ## Rules
@@ -95,6 +98,50 @@ reported but do not fail the lint.
 | `condition_conflict_axes` | error | A `condition_conflict:` record must enumerate the conflict axes (`condition_conflict: axes=pose, lighting`) or explicitly declare `condition_conflict: none`. Free-text conflict notes without enumerated axes fail. |
 | `total_score` | warning | The review record contains a `total_score`. Record fulfilment per instruction instead of collapsing it into one number. |
 | `duplicate_field` | warning | A label is declared more than once; the first declaration wins. |
+| `trace_id_missing` | warning | No `trace_id:` line declared. Warning, not error, so legacy declarations still pass — but without it the declaration cannot be joined across pipeline stages (see trace/1). |
+| `trace_id_format` | error | `trace_id:` is present but malformed: a segment is not `<stage>:<slug>` (slug `[a-z0-9_-]+`), the stage is not one of `beat/shot/dsl/frame/check`, or stages are repeated / out of pipeline order. |
+| `skill_packs_missing` | warning | No `skill_packs:` line declared. Warning, not error, for legacy declarations; reproduction metadata should always carry the skill-pack commit hashes (see trace/1). |
+| `skill_packs_format` | error | A `skill_packs:` entry is not `<repo>@<40-hex commit sha>`, or a repo is listed twice. |
+| `skill_packs_unknown` | warning | A `skill_packs:` repo name is not one of the known packs (`worldskill`, `scenarioskill`, `characterskill`, `affectskill`, `directingskill`, `choreo`, `swordskill`, `danceskill`, `stillframe`, `canvaslint`, `framecheck`) — probably a typo. |
+
+## trace/1 — identity across the pipeline
+
+A declaration travels beat → shot → DSL → generated frame → check
+result, across repos. Line numbers cannot join those stages:
+inserting one declaration shifts every line below it. trace/1 gives
+the declaration a stable identity instead:
+
+- **`trace_id:`** — one or more `<stage>:<slug>` segments joined by
+  `>`, stages in pipeline order (`beat`, `shot`, `dsl`, `frame`,
+  `check`), slug `[a-z0-9_-]+`. Recommended form:
+  `trace_id: beat:<slug>>shot:<slug>>dsl:<slug>`. Each stage appends
+  its own segment (`>frame:<slug>`, then `>check:<slug>`) and keeps
+  the earlier ones, so any stage's record joins back to the beat.
+  A malformed id is an error; a missing one only warns, so existing
+  declarations without a `trace_id:` keep passing.
+- **`content_hash`** — computed by canvaslint, not declared: the
+  first 12 hex chars of the sha256 of the declaration body after
+  whitespace normalisation (CRLF→LF, lines stripped, internal
+  whitespace runs collapsed, blank lines dropped). Reformatting or
+  shifting lines keeps the hash; any content change — including an
+  inserted declaration — changes it. `trace_id` says *which*
+  declaration this is; `content_hash` says *whether the body drifted*
+  since it was recorded.
+- **`skill_packs:`** — reproduction metadata must include the
+  skill-pack versions, not just model/seed/steps: the same seed
+  under a different choreo/swordskill commit is a different
+  declaration. Record full 40-hex commit SHAs, comma-separated:
+  `skill_packs: choreo@<40-hex>, swordskill@<40-hex>`. Treat this as
+  required for any new declaration; the lint only warns when it is
+  absent so legacy declarations still pass. A malformed hash is an
+  error, an unknown repo name warns (typo check).
+
+The verdict/1 result carries all three — `trace_id` (normalised
+string, or `null`), `content_hash`, and `skill_packs`
+(`{repo: commit_sha}`) — so downstream stages can store and join on
+them directly. An issue's `line` is **only a hint** for finding the
+problem in the current file; it is not a join key and must never be
+used to connect records across stages or files.
 
 ## Limits
 
@@ -121,11 +168,14 @@ reported but do not fail the lint.
 python3 test_canvaslint.py
 ```
 
-Measured on 2026-12-18: **36 tests, ALL PASS** (exit 0). Coverage:
+Measured on 2026-12-18: **58 tests, ALL PASS** (exit 0). Coverage:
 a pass and a fail case for every rule above, the A/B one-variable
 check (one change / two changes / added field / identical /
-numeric-string equality), and CLI behaviour (exit 0 on pass, exit 1
-on fail, `--json` output shape on both).
+numeric-string equality), trace/1 (valid chain, missing-id warning,
+malformed ids, content-hash stability under whitespace/line shifts
+and drift on insertion, skill-pack parsing / bad hash / unknown
+repo), and CLI behaviour (exit 0 on pass, exit 1 on fail, `--json`
+output shape on both).
 
 Example measured CLI run — a complete spec whose only problem is an
 over-ceiling weight passes with a warning:
@@ -160,6 +210,9 @@ stillframe, canvaslint, framecheck and choreo share one verdict schema:
   split by severity. The legacy `issues` list is kept unchanged.
 - Tool-specific extra fields are allowed; the object is plain JSON,
   shaped to ride in MCP `structuredContent` under an `outputSchema`.
+  canvaslint adds `trace_id`, `content_hash` and `skill_packs`
+  (see trace/1 above); `lint[].line` is a locating hint only, never
+  a cross-stage join key.
 - Canonical palette (stillframe → framecheck):
   `[{name?, hex: "#RRGGBB", share, colorspace}]`, CSS Color 4 hex
   (sRGB). A name-only declaration is preserved without `hex`, with a

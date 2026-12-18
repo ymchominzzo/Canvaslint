@@ -11,7 +11,11 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from canvaslint import compare_ab, lint_text, parse_fields  # noqa: E402
+from canvaslint import (compare_ab, content_hash, lint_text,  # noqa: E402
+                        parse_fields, parse_skill_packs, parse_trace_id)
+
+CHOREO_SHA = "0123456789abcdef0123456789abcdef01234567"
+SWORD_SHA = "89abcdef0123456789abcdef0123456789abcdef"
 
 GOOD = """\
 subject: a lighthouse keeper (weathered coat:1.2)
@@ -28,6 +32,8 @@ guidance: 7.5
 width: 1024
 height: 1024
 condition_conflict: axes=pose, lighting
+trace_id: beat:lighthouse>shot:wide-1>dsl:keeper-v1
+skill_packs: choreo@0123456789abcdef0123456789abcdef01234567, swordskill@89abcdef0123456789abcdef0123456789abcdef
 """
 
 
@@ -336,10 +342,172 @@ class TestVerdictAndDsl(unittest.TestCase):
 
     def test_stillframe_dsl_plus_label_metadata_passes(self):
         text = DSL + ("negative: blurry\nmodel: m\nseed: 42\n"
-                      "sampler: euler_a\nsteps: 30\nguidance: 7.5\n")
+                      "sampler: euler_a\nsteps: 30\nguidance: 7.5\n"
+                      "trace_id: dsl:cat-v1\n"
+                      f"skill_packs: stillframe@{CHOREO_SHA}\n")
         result = lint_text(text)
         self.assertTrue(result["passed"], result["issues"])
         self.assertEqual(result["lint"], [])
+
+
+class TestTraceId(unittest.TestCase):
+    def test_valid_chain_in_result(self):
+        result = lint_text(GOOD)
+        self.assertEqual(result["trace_id"],
+                         "beat:lighthouse>shot:wide-1>dsl:keeper-v1")
+        self.assertNotIn("trace_id_missing", rules(result))
+        self.assertNotIn("trace_id_format", rules(result))
+
+    def test_all_stages_and_single_segment_pass(self):
+        full = variant(
+            "trace_id: beat:lighthouse>shot:wide-1>dsl:keeper-v1",
+            "trace_id: beat:b1>shot:s1>dsl:d1>frame:f1>check:c1")
+        self.assertTrue(lint_text(full)["passed"])
+        single = variant(
+            "trace_id: beat:lighthouse>shot:wide-1>dsl:keeper-v1",
+            "trace_id: dsl:keeper-v1")
+        self.assertEqual(lint_text(single)["trace_id"], "dsl:keeper-v1")
+
+    def test_spaces_around_separator_normalised(self):
+        result = lint_text(variant(
+            "beat:lighthouse>shot:wide-1",
+            "beat:lighthouse > shot:wide-1"))
+        self.assertEqual(result["trace_id"],
+                         "beat:lighthouse>shot:wide-1>dsl:keeper-v1")
+
+    def test_missing_warns_but_passes_legacy(self):
+        result = lint_text(variant(
+            "trace_id: beat:lighthouse>shot:wide-1>dsl:keeper-v1\n", ""))
+        self.assertIn("trace_id_missing", rules(result))
+        self.assertTrue(result["passed"])  # warning only, legacy compat
+        self.assertIsNone(result["trace_id"])
+
+    def test_malformed_ids_fail(self):
+        for bad in ("beat:Lighthouse",          # slug charset
+                    "scene:lighthouse",          # unknown stage
+                    "beat:",                     # empty slug
+                    "lighthouse",                # no stage prefix
+                    "shot:wide-1>beat:lighthouse",  # out of order
+                    "beat:a>beat:b",             # repeated stage
+                    "beat:a>",                   # empty segment
+                    "beat:a b"):                 # space in slug
+            with self.subTest(bad=bad):
+                result = lint_text(variant(
+                    "beat:lighthouse>shot:wide-1>dsl:keeper-v1", bad))
+                self.assertIn("trace_id_format", rules(result))
+                self.assertFalse(result["passed"])
+                self.assertIsNone(result["trace_id"])
+
+    def test_empty_trace_id_fails(self):
+        result = lint_text(variant(
+            "trace_id: beat:lighthouse>shot:wide-1>dsl:keeper-v1",
+            "trace_id:"))
+        self.assertIn("trace_id_format", rules(result))
+        self.assertFalse(result["passed"])
+
+    def test_parse_trace_id_helper(self):
+        self.assertEqual(parse_trace_id("beat:a>frame:f-2"),
+                         [("beat", "a"), ("frame", "f-2")])
+        with self.assertRaises(ValueError):
+            parse_trace_id("beat:a>beat:b")
+
+
+class TestContentHash(unittest.TestCase):
+    def test_hash_shape_and_in_result(self):
+        result = lint_text(GOOD)
+        self.assertRegex(result["content_hash"], r"^[0-9a-f]{12}$")
+        self.assertEqual(result["content_hash"], content_hash(GOOD))
+
+    def test_whitespace_and_line_shifts_keep_hash(self):
+        shifted = "\n\n  " + GOOD.replace("\n", "  \r\n") + "\n\n"
+        self.assertEqual(content_hash(shifted), content_hash(GOOD))
+        spaced = GOOD.replace("subject: a lighthouse",
+                              "subject:   a\tlighthouse")
+        self.assertEqual(content_hash(spaced), content_hash(GOOD))
+
+    def test_inserted_declaration_changes_hash_not_trace(self):
+        # The pipeline hole this closes: inserting a line shifts every
+        # line number below it, but trace_id stays the join key and
+        # content_hash flags that the body drifted.
+        inserted = GOOD.replace("action:", "note: inserted\naction:", 1)
+        before, after = lint_text(GOOD), lint_text(inserted)
+        self.assertEqual(before["trace_id"], after["trace_id"])
+        self.assertNotEqual(before["content_hash"],
+                            after["content_hash"])
+
+
+class TestSkillPacks(unittest.TestCase):
+    def test_valid_packs_parsed_into_result(self):
+        result = lint_text(GOOD)
+        self.assertEqual(result["skill_packs"],
+                         {"choreo": CHOREO_SHA, "swordskill": SWORD_SHA})
+        self.assertNotIn("skill_packs_missing", rules(result))
+        self.assertNotIn("skill_packs_unknown", rules(result))
+
+    def test_missing_warns_but_passes_legacy(self):
+        result = lint_text(variant(
+            f"skill_packs: choreo@{CHOREO_SHA}, "
+            f"swordskill@{SWORD_SHA}\n", ""))
+        self.assertIn("skill_packs_missing", rules(result))
+        self.assertTrue(result["passed"])  # warning only, legacy compat
+        self.assertEqual(result["skill_packs"], {})
+
+    def test_bad_hash_or_entry_fails(self):
+        for bad in ("choreo@abc123",                 # short hash
+                    "choreo@" + "g" * 40,            # non-hex
+                    "choreo@" + "a" * 41,            # long hash
+                    "choreo",                        # no @hash
+                    f"choreo@{CHOREO_SHA},",         # empty entry
+                    f"choreo@{CHOREO_SHA}, choreo@{SWORD_SHA}"):  # dup
+            with self.subTest(bad=bad):
+                result = lint_text(variant(
+                    f"choreo@{CHOREO_SHA}, swordskill@{SWORD_SHA}", bad))
+                self.assertIn("skill_packs_format", rules(result))
+                self.assertFalse(result["passed"])
+                self.assertEqual(result["skill_packs"], {})
+
+    def test_empty_skill_packs_fails(self):
+        result = lint_text(variant(
+            f"skill_packs: choreo@{CHOREO_SHA}, "
+            f"swordskill@{SWORD_SHA}", "skill_packs:"))
+        self.assertIn("skill_packs_format", rules(result))
+        self.assertFalse(result["passed"])
+
+    def test_unknown_repo_warns_but_passes(self):
+        result = lint_text(variant(
+            f"choreo@{CHOREO_SHA}, swordskill@{SWORD_SHA}",
+            f"choreo@{CHOREO_SHA}, nosuchskill@{SWORD_SHA}"))
+        self.assertIn("skill_packs_unknown", rules(result))
+        self.assertTrue(result["passed"])
+        self.assertEqual(result["skill_packs"]["nosuchskill"], SWORD_SHA)
+
+    def test_all_known_repos_accepted(self):
+        known = ["worldskill", "scenarioskill", "characterskill",
+                 "affectskill", "directingskill", "choreo",
+                 "swordskill", "danceskill", "stillframe",
+                 "canvaslint", "framecheck"]
+        value = ", ".join(f"{name}@{CHOREO_SHA}" for name in known)
+        result = lint_text(variant(
+            f"choreo@{CHOREO_SHA}, swordskill@{SWORD_SHA}", value))
+        self.assertNotIn("skill_packs_unknown", rules(result))
+        self.assertEqual(len(result["skill_packs"]), len(known))
+
+    def test_uppercase_hash_lowercased(self):
+        result = lint_text(variant(CHOREO_SHA, CHOREO_SHA.upper()))
+        self.assertEqual(result["skill_packs"]["choreo"], CHOREO_SHA)
+
+    def test_parse_skill_packs_helper(self):
+        self.assertEqual(parse_skill_packs(f"choreo@{CHOREO_SHA}"),
+                         {"choreo": CHOREO_SHA})
+        with self.assertRaises(ValueError):
+            parse_skill_packs("choreo@xyz")
+
+    def test_trace_fields_present_even_on_failure(self):
+        result = lint_text("subject: only this\n")
+        self.assertFalse(result["passed"])
+        self.assertIsNone(result["trace_id"])
+        self.assertRegex(result["content_hash"], r"^[0-9a-f]{12}$")
+        self.assertEqual(result["skill_packs"], {})
 
 
 if __name__ == "__main__":

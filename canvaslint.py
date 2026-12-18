@@ -27,6 +27,8 @@ the label are tolerated. Canonical example::
     width: 1024
     height: 1024
     condition_conflict: axes=pose, lighting
+    trace_id: beat:lighthouse>shot:wide-1>dsl:keeper-v1
+    skill_packs: choreo@0123456789abcdef0123456789abcdef01234567
 
 Aliases: ``negative_prompt`` -> ``negative``;
 ``guidance_scale`` / ``cfg_scale`` / ``cfg`` -> ``guidance``.
@@ -52,6 +54,18 @@ Severity values follow SARIF 2.1.0 ``level``
 (error|warning|note|none); "warn" is never emitted. ``issues`` is
 kept for backward compatibility; ``lint`` is the canonical form.
 
+trace/1 identity: the result also carries ``trace_id`` (the declared
+``trace_id:`` chain, or None), ``content_hash`` (first 12 hex chars
+of the sha256 of the whitespace-normalised declaration body) and
+``skill_packs`` (``{repo: commit_sha}`` parsed from the
+``skill_packs:`` line). ``trace_id`` + ``content_hash`` are the join
+key across pipeline stages (beat -> shot -> DSL -> frame -> check);
+an issue's ``line`` is only a human hint for locating the problem in
+the current file — inserting a declaration shifts line numbers, so
+``line`` must never be used as a cross-stage join key. Missing
+``trace_id`` / ``skill_packs`` warn rather than error, so legacy
+declarations without them still pass.
+
 ``passed`` is True when there are no ``error``-severity issues.
 Warnings are reported but do not fail the lint. CLI exit code is
 0 when passed, 1 when not (2 for usage / IO errors).
@@ -60,13 +74,16 @@ Warnings are reported but do not fail the lint. CLI exit code is
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import sys
 from pathlib import Path
 
 __all__ = ["lint_text", "lint_file", "compare_ab", "parse_fields",
-           "FIVE_FIELDS", "METADATA_FIELDS", "MAX_WEIGHT"]
+           "content_hash", "parse_trace_id", "parse_skill_packs",
+           "FIVE_FIELDS", "METADATA_FIELDS", "MAX_WEIGHT",
+           "TRACE_STAGES", "KNOWN_SKILL_PACKS"]
 
 # The five prompt fields, in required order.
 FIVE_FIELDS = ["subject", "action", "setting", "style", "lighting"]
@@ -81,6 +98,27 @@ METADATA_FIELDS = ["model", "seed", "sampler", "steps",
 # the right ceiling depends on the model/parser, which canvaslint
 # cannot see. 1.5 is the assumed threshold.
 MAX_WEIGHT = 1.5
+
+# trace/1: pipeline stages in chain order. A trace_id is one or more
+# ``<stage>:<slug>`` segments joined by ``>``, stages strictly
+# increasing in this order, e.g. ``beat:duel>shot:wide-1>dsl:keeper``.
+# The slug is the stable per-stage name; together with content_hash
+# it joins beat -> shot -> DSL -> generated frame -> check result
+# across repos, where line numbers cannot (insertions shift them).
+TRACE_STAGES = ["beat", "shot", "dsl", "frame", "check"]
+
+_TRACE_SEGMENT_RE = re.compile(r"([a-z]+):([a-z0-9_-]+)")
+
+# Skill-pack repos whose commit hash belongs in the reproduction
+# metadata: model/seed/steps alone do not reproduce a declaration
+# whose meaning depends on the skill pack version that produced it.
+KNOWN_SKILL_PACKS = [
+    "worldskill", "scenarioskill", "characterskill", "affectskill",
+    "directingskill", "choreo", "swordskill", "danceskill",
+    "stillframe", "canvaslint", "framecheck",
+]
+
+_SKILL_PACK_ENTRY_RE = re.compile(r"([A-Za-z][A-Za-z0-9_-]*)@([0-9a-fA-F]{40})")
 
 ALIASES = {
     "negative_prompt": "negative",
@@ -149,6 +187,142 @@ def parse_fields(text):
         label = ALIASES.get(label, label)
         put(label, m.group(2).strip(), lineno)
     return fields, duplicates
+
+
+def content_hash(text):
+    """First 12 hex chars of the sha256 of the normalised body.
+
+    Normalisation: CRLF/CR -> LF, each line stripped with internal
+    whitespace runs collapsed to one space, blank lines dropped.
+    Reformatting or shifting lines therefore keeps the hash, while
+    any content change (including an inserted declaration) changes
+    it — the drift detector that pairs with the stable trace_id.
+    """
+    lines = [" ".join(line.split()) for line in
+             text.replace("\r\n", "\n").replace("\r", "\n").split("\n")]
+    normalised = "\n".join(line for line in lines if line)
+    return hashlib.sha256(normalised.encode("utf-8")).hexdigest()[:12]
+
+
+def parse_trace_id(value):
+    """Parse a trace/1 id into ``[(stage, slug), ...]``.
+
+    Raises ValueError with a human-readable reason on any format
+    problem: unknown stage, bad slug (``[a-z0-9_-]+``), empty
+    segment, or stages out of pipeline order / repeated.
+    """
+    segments = []
+    last_index = -1
+    for raw in value.split(">"):
+        segment = raw.strip()
+        m = _TRACE_SEGMENT_RE.fullmatch(segment)
+        if not m:
+            raise ValueError(
+                f"segment '{segment}' is not of the form "
+                f"<stage>:<slug> with slug matching [a-z0-9_-]+")
+        stage, slug = m.groups()
+        if stage not in TRACE_STAGES:
+            raise ValueError(
+                f"unknown stage '{stage}' "
+                f"(expected one of {'/'.join(TRACE_STAGES)})")
+        index = TRACE_STAGES.index(stage)
+        if index <= last_index:
+            raise ValueError(
+                f"stage '{stage}' is repeated or out of order; "
+                f"stages must follow {' > '.join(TRACE_STAGES)}")
+        last_index = index
+        segments.append((stage, slug))
+    if not segments:
+        raise ValueError("trace_id is empty")
+    return segments
+
+
+def parse_skill_packs(value):
+    """Parse ``name@<40-hex>[, name@<40-hex> ...]`` into a dict.
+
+    Hashes are lowercased. Raises ValueError on a malformed entry
+    (missing ``@``, hash not exactly 40 hex chars) or a repo listed
+    twice. Unknown repo names are *not* an error here; the lint
+    layer warns about them.
+    """
+    packs = {}
+    for raw in value.split(","):
+        entry = raw.strip()
+        if not entry:
+            raise ValueError("empty entry in skill_packs list")
+        m = _SKILL_PACK_ENTRY_RE.fullmatch(entry)
+        if not m:
+            raise ValueError(
+                f"entry '{entry}' is not of the form "
+                f"<repo>@<40-hex commit sha>")
+        name, sha = m.groups()
+        if name in packs:
+            raise ValueError(f"skill pack '{name}' is listed twice")
+        packs[name] = sha.lower()
+    if not packs:
+        raise ValueError("skill_packs is empty")
+    return packs
+
+
+def _check_trace_id(fields, issues):
+    """Return the declared trace_id string, or None."""
+    if "trace_id" not in fields:
+        issues.append(_issue(
+            "trace_id_missing", "warning", None,
+            "no trace_id declared ('trace_id:' line absent); without "
+            "it this declaration cannot be joined to its beat/shot/"
+            "frame/check records — line numbers shift on insertion "
+            "and are not a join key"))
+        return None
+    value, line = fields["trace_id"]
+    if not value:
+        issues.append(_issue(
+            "trace_id_format", "error", line,
+            "'trace_id:' is present but empty"))
+        return None
+    try:
+        parse_trace_id(value)
+    except ValueError as exc:
+        issues.append(_issue(
+            "trace_id_format", "error", line,
+            f"trace_id '{value}' is malformed: {exc}; recommended "
+            "form is 'beat:<slug>>shot:<slug>>dsl:<slug>'"))
+        return None
+    # Normalised form (no spaces around '>') is the join key.
+    return ">".join(segment.strip() for segment in value.split(">"))
+
+
+def _check_skill_packs(fields, issues):
+    """Return the parsed {repo: commit_sha} dict ({} if absent/bad)."""
+    if "skill_packs" not in fields:
+        issues.append(_issue(
+            "skill_packs_missing", "warning", None,
+            "no skill_packs declared ('skill_packs:' line absent); "
+            "record the skill-pack commit hashes (e.g. "
+            "'skill_packs: choreo@<40-hex>') or the declaration "
+            "cannot be reproduced against the pack version that "
+            "produced it"))
+        return {}
+    value, line = fields["skill_packs"]
+    if not value:
+        issues.append(_issue(
+            "skill_packs_format", "error", line,
+            "'skill_packs:' is present but empty"))
+        return {}
+    try:
+        packs = parse_skill_packs(value)
+    except ValueError as exc:
+        issues.append(_issue(
+            "skill_packs_format", "error", line,
+            f"skill_packs '{value}' is malformed: {exc}"))
+        return {}
+    for name in packs:
+        if name not in KNOWN_SKILL_PACKS:
+            issues.append(_issue(
+                "skill_packs_unknown", "warning", line,
+                f"skill pack '{name}' is not a known repo "
+                f"({', '.join(KNOWN_SKILL_PACKS)}); check for a typo"))
+    return packs
 
 
 def _check_five_fields(fields, issues):
@@ -331,8 +505,13 @@ def lint_text(text):
     _check_metadata(fields, issues)
     _check_condition_conflict(fields, issues)
     _check_total_score(text, issues)
+    trace_id = _check_trace_id(fields, issues)
+    skill_packs = _check_skill_packs(fields, issues)
     passed = not any(i["severity"] == "error" for i in issues)
-    return _verdict(issues, passed)
+    return _verdict(issues, passed,
+                    {"trace_id": trace_id,
+                     "content_hash": content_hash(text),
+                     "skill_packs": skill_packs})
 
 
 def lint_file(path):
