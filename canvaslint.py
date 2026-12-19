@@ -115,7 +115,7 @@ _TRACE_SEGMENT_RE = re.compile(r"([a-z]+):([a-z0-9_-]+)")
 KNOWN_SKILL_PACKS = [
     "worldskill", "scenarioskill", "characterskill", "affectskill",
     "directingskill", "choreo", "swordskill", "danceskill",
-    "stillframe", "canvaslint", "framecheck",
+    "stillframe", "canvaslint", "framecheck", "stillgen",
 ]
 
 _SKILL_PACK_ENTRY_RE = re.compile(r"([A-Za-z][A-Za-z0-9_-]*)@([0-9a-fA-F]{40})")

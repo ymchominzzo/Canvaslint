@@ -102,7 +102,7 @@ reported but do not fail the lint.
 | `trace_id_format` | error | `trace_id:` is present but malformed: a segment is not `<stage>:<slug>` (slug `[a-z0-9_-]+`), the stage is not one of `beat/shot/dsl/frame/check`, or stages are repeated / out of pipeline order. |
 | `skill_packs_missing` | warning | No `skill_packs:` line declared. Warning, not error, for legacy declarations; reproduction metadata should always carry the skill-pack commit hashes (see trace/1). |
 | `skill_packs_format` | error | A `skill_packs:` entry is not `<repo>@<40-hex commit sha>`, or a repo is listed twice. |
-| `skill_packs_unknown` | warning | A `skill_packs:` repo name is not one of the known packs (`worldskill`, `scenarioskill`, `characterskill`, `affectskill`, `directingskill`, `choreo`, `swordskill`, `danceskill`, `stillframe`, `canvaslint`, `framecheck`) — probably a typo. |
+| `skill_packs_unknown` | warning | A `skill_packs:` repo name is not one of the known packs (`worldskill`, `scenarioskill`, `characterskill`, `affectskill`, `directingskill`, `choreo`, `swordskill`, `danceskill`, `stillframe`, `canvaslint`, `framecheck`, `stillgen`) — probably a typo. |
 
 ## trace/1 — identity across the pipeline
 

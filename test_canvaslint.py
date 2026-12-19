@@ -16,6 +16,7 @@ from canvaslint import (compare_ab, content_hash, lint_text,  # noqa: E402
 
 CHOREO_SHA = "0123456789abcdef0123456789abcdef01234567"
 SWORD_SHA = "89abcdef0123456789abcdef0123456789abcdef"
+STILLGEN_SHA = "fedcba9876543210fedcba9876543210fedcba98"
 
 GOOD = """\
 subject: a lighthouse keeper (weathered coat:1.2)
@@ -485,12 +486,24 @@ class TestSkillPacks(unittest.TestCase):
         known = ["worldskill", "scenarioskill", "characterskill",
                  "affectskill", "directingskill", "choreo",
                  "swordskill", "danceskill", "stillframe",
-                 "canvaslint", "framecheck"]
+                 "canvaslint", "framecheck", "stillgen"]
         value = ", ".join(f"{name}@{CHOREO_SHA}" for name in known)
         result = lint_text(variant(
             f"choreo@{CHOREO_SHA}, swordskill@{SWORD_SHA}", value))
         self.assertNotIn("skill_packs_unknown", rules(result))
         self.assertEqual(len(result["skill_packs"]), len(known))
+
+    def test_stillgen_pack_passes_without_warning(self):
+        # stillgen compiles the image spec and hands it to canvaslint;
+        # it is a known pack, so it must not raise skill_packs_unknown.
+        result = lint_text(variant(
+            f"choreo@{CHOREO_SHA}, swordskill@{SWORD_SHA}",
+            f"stillgen@{STILLGEN_SHA}"))
+        self.assertTrue(result["passed"], result["issues"])
+        self.assertEqual(result["issues"], [])
+        self.assertEqual(result["warnings"], [])
+        self.assertEqual(result["skill_packs"], {"stillgen": STILLGEN_SHA})
+        self.assertNotIn("skill_packs_unknown", rules(result))
 
     def test_uppercase_hash_lowercased(self):
         result = lint_text(variant(CHOREO_SHA, CHOREO_SHA.upper()))
