@@ -101,6 +101,27 @@ Rules (all skipped when no ``vector_*`` line is present):
 - ``vector_fixed_anchor_missing`` (warning) every layer has an incoming edge.
 - ``vector_palette_shares_invalid`` (error) / ``vector_palette_shares_sum``
   (warning) for style palette shares.
+
+Action blocking prompt lint (2026-12-19, action-blocking rules): the
+same 실사 액션 principles scan the prompt/action prose (ruled by pattern
+hits; skipped when no trigger is present):
+
+- ``blocking_prompt_weave`` (error)         unannounced crossing/weaving
+  (weaving past each other / darts behind / steps over / slides between /
+  vaults over) unless a ``blocking:`` declaration's movements hand it over.
+- ``blocking_prompt_depth_plane`` (warning) 2D front/back plane split.
+- ``blocking_prompt_melee_range`` (warning) melee wording without a
+  declared contact distance (0.5-1.0 m arm-reach band).
+- ``blocking_prompt_friendly_fire`` (warning) ally-facing / duel wording.
+- ``blocking_prompt_exaggeration`` (warning) sparks · spinning brass casing ·
+  bright muzzle flash · muzzle flash flooding · blast eruption.
+- ``blocking_prompt_physics_causation`` (error) result-only knockdown/push
+  (shove ... flat/back, hurled backward, drops low, ragdoll) without the
+  3-beat triad [contact part → force direction → collapse/avoid pose].
+- ``blocking_prompt_offhand`` (error) shooting sentence without an off-hand
+  pin (two-handed pistol grip / off-hand tucked at chest/hip guard), or
+  grapple and shooting mixed in one sentence without a declared contact
+  target, or grabbing empty air.
 """
 
 from __future__ import annotations
@@ -911,7 +932,7 @@ def _check_vector_layers(text, issues):
     # ---- fixed anchor layer (design 5.5)
     incoming_layers = set()
     for edge, _ in valid_edges:
-        _, dst_layer, ok = _v_parse_address(edge.get("to"))
+        dst_layer, _, ok = _v_parse_address(edge.get("to"))
         if ok:
             incoming_layers.add(dst_layer)
     if len(incoming_layers) >= len(VECTOR_LAYERS):
@@ -925,6 +946,332 @@ def _check_vector_layers(text, issues):
             "edge_count": len(valid_edges),
             "cycle_count": len(cycles),
             "double_count": bool(subject_abs_lines and camera_abs_lines)}
+
+
+# --- action blocking prompt lint (2026-12-19) ---------------------------
+# Same rules as choreo/action_blocking.py PROMPT_RULES (repos do not import
+# each other; patterns are duplicated here on purpose).  Optional
+# ``blocking: {json}`` line hands over movements / cast off-hand pins so a
+# declared movement is allowed and an undeclared one is blocked.
+_BLOCKING_LABEL_RE = re.compile(
+    r"^\s*[-*]?\s*\*{0,2}blocking\*{0,2}\s*:\s*(.*)$", re.IGNORECASE)
+_AB_WEAVE_PATTERNS = (
+    ("weave", re.compile(r"weav(?:e|es|ing)\s+past", re.I), "weaving past each other"),
+    ("weave", re.compile(r"weav(?:e|es|ing)\s+(?:through|between)", re.I), "weaving through/between"),
+    ("dart_behind", re.compile(r"\bdarts?\s+(?:past|behind)\b", re.I), "darts past/behind"),
+    ("dart_behind", re.compile(r"\bdarting\s+(?:past|behind)\b", re.I), "darting past/behind"),
+    ("step_over", re.compile(r"\bsteps?\s+over\b", re.I), "steps over"),
+    ("step_over", re.compile(r"\bstepping\s+over\b", re.I), "stepping over"),
+    ("cross_behind", re.compile(r"\bcross(?:es|ing)?\s+behind\b", re.I), "crosses behind"),
+    ("pass_each_other", re.compile(r"\bpass(?:es|ing)?\s+each\s+other\b", re.I), "passing each other"),
+    ("slide_between", re.compile(r"\bslid(?:e|es|ing)\s+(?:low\s+)?between\b", re.I), "slides between"),
+    ("vault_over", re.compile(r"\bvaults?\s+over\b", re.I), "vaults over"),
+    ("weave", re.compile(r"서로\s*교차|엇갈려\s*지나|스쳐\s*지나"), "서로 교차"),
+    ("dart_behind", re.compile(r"등\s*뒤를\s*스(?:쳐|치)|등\s*뒤로\s*파고"), "등 뒤를 스침"),
+    ("step_over", re.compile(r"위로\s*올라서"), "위로 올라서기"),
+    ("slide_between", re.compile(r"다리\s*사이로|사이로\s*(?:파고들|미끄러)"), "사이로 파고들기"),
+)
+_AB_MOVE_KIND_ALIASES = {
+    "weave": {"weave", "cross", "lane_change"},
+    "cross": {"cross", "lane_change", "cross_behind"},
+    "cross_behind": {"cross_behind", "cross", "lane_change"},
+    "dart_behind": {"dart_behind", "lane_change", "cross"},
+    "step_over": {"step_over", "cross"},
+    "slide_between": {"slide_between", "cross"},
+    "vault_over": {"vault_over", "cross"},
+    "pass_each_other": {"pass_each_other", "pass_by", "lane_change", "cross"},
+}
+_AB_DEPTH_PLANE_PATTERNS = (
+    re.compile(r"\bfront\s*=\s*[^,;]+[,;]\s*back\s*=", re.I),
+    re.compile(r"\bfront\s*/\s*back\s+(?:split|layer|rows?|planes?)\b", re.I),
+    re.compile(r"\bfront\s+(?:row|layer)\b[^.;]{0,60}\bback\s+(?:row|layer)\b", re.I),
+    re.compile(r"앞줄[^.]{0,40}뒷줄"),
+    re.compile(r"앞\s*=\s*[^,]+,\s*뒤\s*="),
+)
+_AB_MELEE_CUE = re.compile(
+    r"\bkrav[\s-]*maga\b|\bwrist\s*twist\b|\btwists?\s+(?:\w+\s+){0,3}wrist\b|"
+    r"\belbows?\b|\belbowed\b|\bknee\s+strike\b|\bkicks?\b|\bkicked\b|"
+    r"\bkicking\b|\bpunches?\b|\bpunched\b|\bgrapples?\b|\bgrabbed\b|"
+    r"\bstabs?\b|\bstabbed\b|\bthrusts?\b|\bslashes?\b|\bslashed\b|"
+    r"\bcleaves?\b|\bshoves?\b|\bshoved\b|\bheadbutts?\b|"
+    r"크라브\s*마가|손목\s*비틀|팔꿈치|무릎\s*타격|발차기|주먹|베기|찌르기|밀치",
+    re.I)
+_AB_CONTACT_DECL_CUE = re.compile(
+    r"(?:contact|distance|reach)\s*(?:distance)?\s*[:=]?\s*(?:0?\.[5-9]|1(?:\.0)?)|"
+    r"\b(?:0?\.[5-9]|1(?:\.0)?)\s*m(?:etre|eter)?s?\b[^.;]{0,30}"
+    r"\b(?:contact|touch|reach|apart|away)\b|"
+    r"\bwithin\s+arm'?s\s+reach\b|\bat\s+arm'?s\s+length\b|"
+    r"\bcontact\s+distance\b|접촉\s*거리|(?:0\.5|1(?:\.0)?)\s*m[^.]{0,20}접촉",
+    re.I)
+_AB_SHOOT_CUE = re.compile(
+    r"\b(?:fires?|firing|fired|shoots?|shooting|gunshots?|pistol\s+shot|"
+    r"pistol\s+fire|point-blank\s+shot|covering\s+shot)\b|"
+    r"사격|총을\s*쏘|총성|권총을?\s*발사", re.I)
+_AB_PIN_CUE = re.compile(
+    r"two[\s-]*handed(?:\s+pistol)?\s+grip|\btwo[\s-]*handed\b|"
+    r"off[\s-]*hand\s+(?:tucked|at|rests?|braced|pinned)|"
+    r"off[\s-]*hand\s+(?:at|against)\s+(?:chest|hip|waist)|"
+    r"support[\s-]*hand(?:\s+grip)?|weak[\s-]*hand|양손\s*그립|보조수|비무장\s*손",
+    re.I)
+_AB_GRAPPLE_CUE = re.compile(
+    r"krav[\s-]*maga|\bwrist\s*twist\b|\btwists?\s+(?:\w+\s+){0,3}wrist\b|"
+    r"\bgrapples?\b|\bgrabs?\b|\bgrabbed\b|"
+    r"\bcatches?\s+(?:\w+\s+){0,4}(?:wrist|arm|throat|neck)\b|"
+    r"\bclinch(?:es|ed)?\b|크라브\s*마가|손목\s*비틀|멱살", re.I)
+_AB_FRIENDLY_FIRE_PATTERNS = (
+    re.compile(r"\bfacing\s+each\s+other\b|\bface\s+each\s+other\b", re.I),
+    re.compile(r"\b(?:sword|blade|knife|fist)\s+duel\b|\bblade\s+against\s+blade\b", re.I),
+    re.compile(r"\bshoots?\s+(?:at\s+)?(?:his|her|their)\s+(?:own\s+)?"
+               r"(?:ally|allies|teammate|partner|friend)s?\b", re.I),
+    re.compile(r"\b(?:back|behind)\s+(?:his|her|own)\s+back\s+(?:shot|fire)\b", re.I),
+    re.compile(r"마주\s*보(?:고|며)|칼을\s*맞부딪|결투", re.I),
+)
+_AB_EXAGGERATION_TRIGGERS = (
+    (re.compile(r"\borange\s+sparks?\b", re.I), "orange sparks", "black liquid splash"),
+    (re.compile(r"\bspin(?:ning|s)?\s+brass\s+casings?\b", re.I),
+     "spinning brass casing", "remove the casing emphasis"),
+    (re.compile(r"\bbrass\s+casings?\b", re.I), "brass casing", "remove the casing emphasis"),
+    (re.compile(r"\bbright\s+muzzle\s+flash\b", re.I), "bright muzzle flash", "brief crisp muzzle pop"),
+    (re.compile(r"\bmuzzle\s+flash\s+floods?\b", re.I), "muzzle flash floods the frame", "brief crisp muzzle pop"),
+    (re.compile(r"\bmuzzle\s+flash\b", re.I), "muzzle flash", "brief crisp muzzle pop"),
+    (re.compile(r"\bsparks?\b", re.I), "sparks", "black liquid splash"),
+    (re.compile(r"\brolling\s+blast\b|\berupts?\s+(?:a|an)\s+(?:rolling\s+)?blast\b", re.I),
+     "blast eruption", "black liquid splash"),
+    (re.compile(r"\bcolossal\s+(?:diagonal\s+)?arc\b", re.I), "colossal arc", "keep weapon scale physical"),
+    (re.compile(r"불꽃|스파크|회전하는\s*탄피|머즐\s*플래시|화염\s*폭발", re.I),
+     "과장 이펙트", "black liquid splash / brief crisp muzzle pop"),
+)
+_AB_RESULT_ONLY_PATTERNS = (
+    re.compile(r"\bshov(?:e|es|ed|ing)\b[^.;!?]{0,40}\b(?:flat|back(?:ward)?|down|away)\b", re.I),
+    re.compile(r"\bhurl(?:ed|s|ing)?\b[^.;!?]{0,25}\bback(?:ward)?\b", re.I),
+    re.compile(r"\bflung\b[^.;!?]{0,25}\bback(?:ward)?\b", re.I),
+    re.compile(r"\bragdoll(?:s|ed|ing)?\b", re.I),
+    re.compile(r"\b(?:sends?|sent|sending)\b[^.;!?]{0,30}\b(?:flat|flying|sprawling|sliding\s+across)\b", re.I),
+    re.compile(r"\bdrops?\s+low\b|\bdropping\s+low\b|\bdropped\s+low\b", re.I),
+    re.compile(r"\bknock(?:s|ed|ing)?\s+(?:flat|back(?:ward)?|down|off\s+\w+\s+feet)\b", re.I),
+    re.compile(r"밀쳐\s*쓰러|뒤로\s*날려|낮게\s*숙여|엎어|튕겨\s*나가|주저앉"),
+)
+_AB_CONTACT_PART_CUE = re.compile(
+    r"\b(?:sole|boot|palm|fist|shoulder|heel|forearm|elbow|knee|wrist|chest|"
+    r"ankle|hip|blade|guard|cross-?guard|knuckles?)\b|"
+    r"발바닥|가슴|발목|손바닥|어깨|팔꿈치|무릎|칼날", re.I)
+_AB_FORCE_DIR_CUE = re.compile(
+    r"(?:->|→)|\b(?:into|against|toward|towards|backward|backwards|downward|"
+    r"forward|sideways|away|down)\b|뒤로|앞으로|아래로|쪽으로|향해", re.I)
+_AB_COLLAPSE_CUE = re.compile(
+    r"\b(?:flat|sprawl|sprawling|collapse|collapsing|collapsed|prone|stumble|"
+    r"stumbling|stagger|staggering|roll|rolling|fell|fall|falling|crouch|"
+    r"crouching|crouched|duck|ducking|kneel|kneeling|slump\w*)\b|"
+    r"엎어|쓰러|무너|주저앉|웅크|피하|숙하", re.I)
+_AB_SENTENCE_SPLIT = re.compile(r"(?<=[.!?;])\s+|\n+")
+
+
+def _ab_line_of(text, pos):
+    return text.count("\n", 0, pos) + 1
+
+
+def _ab_scan_declaration(text, issues):
+    """Optional ``blocking: {json}`` line -> (decl_or_None, masked_text)."""
+    lines = text.split("\n")
+    masked = list(lines)
+    decl = None
+    for i, raw in enumerate(lines):
+        m = _BLOCKING_LABEL_RE.match(raw)
+        if not m:
+            continue
+        value = m.group(1).strip()
+        masked[i] = " " * len(raw)
+        if not value:
+            continue
+        try:
+            data = json.loads(value)
+        except (ValueError, TypeError) as exc:
+            issues.append(_issue(
+                "blocking_format", "error", i + 1,
+                f"'blocking' value must be JSON: {exc}"))
+            continue
+        if not isinstance(data, dict):
+            issues.append(_issue(
+                "blocking_format", "error", i + 1,
+                "blocking must be a JSON object declaration"))
+            continue
+        decl = data
+        break
+    return decl, "\n".join(masked)
+
+
+def _ab_pinned_decl(decl):
+    if not isinstance(decl, dict):
+        return False
+    pin_re = re.compile(
+        r"two[\s-]*handed(?:\s+pistol)?\s+grip|^two[\s-]*handed$|"
+        r"tucked\s+(?:at|against)?\s*(?:chest|hip|waist)", re.I)
+    for c in decl.get("cast") or []:
+        if not isinstance(c, dict):
+            continue
+        fac = str(c.get("faction", "ally")).strip().lower()
+        if fac not in ("ally", "아군", "hero", "protagonist", ""):
+            continue
+        for key in ("off_hand", "grip"):
+            val = str(c.get(key, "")).replace("_", " ").strip()
+            if val and pin_re.search(val):
+                return True
+    return False
+
+
+def _check_action_blocking(text, issues):
+    """Action blocking prompt lint (see module docstring)."""
+    decl, prose = _ab_scan_declaration(text, issues)
+    declared_kinds = set()
+    if isinstance(decl, dict):
+        for mv in decl.get("movements") or []:
+            if isinstance(mv, dict) and mv.get("kind"):
+                declared_kinds.add(re.sub(r"[\s_]+", "_", str(mv["kind"]).strip().lower()))
+    pinned = _ab_pinned_decl(decl)
+
+    # ---- 1. weave / unannounced crossing
+    seen = {}
+    for kind, rx, label in _AB_WEAVE_PATTERNS:
+        for m in rx.finditer(prose):
+            seen.setdefault(kind, (label, m.group(0), m.start()))
+    for kind, (label, hit, pos) in seen.items():
+        allowed = _AB_MOVE_KIND_ALIASES.get(kind, {kind})
+        if declared_kinds & allowed:
+            continue
+        issues.append(_issue(
+            "blocking_prompt_weave", "error", _ab_line_of(prose, pos),
+            f"unannounced crossing/movement '{hit.strip()}' ({label}): declare "
+            "the movement (kind, path, t_start/t_end) in blocking.movements, "
+            "or keep each figure in its own lane — the tool did not hand over "
+            "this movement"))
+
+    # ---- 2. 2D front/back plane split
+    for rx in _AB_DEPTH_PLANE_PATTERNS:
+        m = rx.search(prose)
+        if m:
+            issues.append(_issue(
+                "blocking_prompt_depth_plane", "warning",
+                _ab_line_of(prose, m.start()),
+                f"2D front/back plane split wording '{m.group(0).strip()}': use "
+                "three-quarter diagonal depth — enemies press in from "
+                "foreground/midground left·right and pour in from the background"))
+            break
+
+    # ---- 3. melee range
+    if not _AB_CONTACT_DECL_CUE.search(prose):
+        m = _AB_MELEE_CUE.search(prose)
+        if m:
+            issues.append(_issue(
+                "blocking_prompt_melee_range", "warning",
+                _ab_line_of(prose, m.start()),
+                f"melee action '{m.group(0).strip()}' without a declared contact "
+                "distance: krav-maga / blade / kick only exist while the enemy "
+                "is within arm's reach (0.5-1.0 m) — declare contact distance"))
+
+    # ---- 4. friendly fire
+    for rx in _AB_FRIENDLY_FIRE_PATTERNS:
+        m = rx.search(prose)
+        if m:
+            issues.append(_issue(
+                "blocking_prompt_friendly_fire", "warning",
+                _ab_line_of(prose, m.start()),
+                f"ally-facing / duel wording '{m.group(0).strip()}': heroes face "
+                "outward only; no hero points a weapon at another hero "
+                "(faction ally→ally)"))
+            break
+
+    # ---- 5. exaggeration triggers
+    taken = []
+    for rx, label, repl in _AB_EXAGGERATION_TRIGGERS:
+        for m in rx.finditer(prose):
+            if any(m.start() < e and s < m.end() for s, e in taken):
+                continue
+            taken.append((m.start(), m.end()))
+            issues.append(_issue(
+                "blocking_prompt_exaggeration", "warning",
+                _ab_line_of(prose, m.start()),
+                f"exaggeration trigger '{label}': scale-breaking effect — "
+                f"replace with '{repl}' (brief crisp muzzle pop / black liquid "
+                "splash)"))
+
+    # ---- 6. physics causation 3-beat (sentence level)
+    missing = []
+    pos = 0
+    for sent in _AB_SENTENCE_SPLIT.split(prose):
+        start = prose.find(sent, pos) if sent else pos
+        if start < 0:
+            start = pos
+        pos = start + len(sent)
+        if not sent.strip():
+            continue
+        hit = None
+        for rx in _AB_RESULT_ONLY_PATTERNS:
+            m = rx.search(sent)
+            if m:
+                hit = m.group(0).strip()
+                break
+        if not hit:
+            continue
+        lacking = []
+        if not _AB_CONTACT_PART_CUE.search(sent):
+            lacking.append("contact part")
+        if not _AB_FORCE_DIR_CUE.search(sent):
+            lacking.append("force direction")
+        if not _AB_COLLAPSE_CUE.search(sent):
+            lacking.append("collapse/avoid pose")
+        if lacking:
+            missing.append((hit, lacking, start))
+    for hit, lacking, start in missing:
+        issues.append(_issue(
+            "blocking_prompt_physics_causation", "error",
+            _ab_line_of(prose, start),
+            f"result-only action '{hit}' lacks {', '.join(lacking)}: write "
+            "[contact part → force direction → collapse/avoid pose] so nobody "
+            "falls without a cause"))
+
+    # ---- 7. off-hand pin / grapple+shoot mix / empty-hand grab
+    pin_in_text = bool(_AB_PIN_CUE.search(prose))
+    pos = 0
+    for sent in _AB_SENTENCE_SPLIT.split(prose):
+        start = prose.find(sent, pos) if sent else pos
+        if start < 0:
+            start = pos
+        pos = start + len(sent)
+        if not sent.strip():
+            continue
+        shoot = _AB_SHOOT_CUE.search(sent)
+        grapple = _AB_GRAPPLE_CUE.search(sent)
+        if shoot and not (pinned or pin_in_text):
+            issues.append(_issue(
+                "blocking_prompt_offhand", "error",
+                _ab_line_of(prose, start + shoot.start()),
+                "shooting sentence without an off-hand pin: name 'two-handed "
+                "pistol grip' or 'off-hand tucked at chest/hip guard' — the "
+                "free hand must not reach into empty air"))
+        if shoot and grapple:
+            target_contact = re.search(
+                r"\b(?:contact|within\s+arm|0?\.[5-9]\s*m|1(?:\.0)?\s*m|"
+                r"its\s+(?:wrist|arm|throat|neck)|the\s+zombie'?s?\s+"
+                r"(?:wrist|arm|throat|neck))\b", sent, re.I)
+            if not target_contact:
+                issues.append(_issue(
+                    "blocking_prompt_offhand", "error",
+                    _ab_line_of(prose, start + shoot.start()),
+                    "grapple and shooting mixed in one sentence without a "
+                    "declared contact target: split them — grapple only with a "
+                    "named target at 0.5-1.0 m, then a separate shooting "
+                    "sentence with the off-hand pinned"))
+        if grapple:
+            m = re.search(r"\b(?:catches?|grabs?|grapples?|twists?)\s+"
+                          r"(?:at\s+|on\s+|toward\s+)?"
+                          r"(?:a|an|the|his|her|its)?\s*(\w+)", sent, re.I)
+            if m and m.group(1).strip().lower() in {
+                    "air", "nothing", "empty", "space", "hand", "fist"}:
+                issues.append(_issue(
+                    "blocking_prompt_offhand", "error",
+                    _ab_line_of(prose, start + grapple.start()),
+                    "grapple against empty air: a grab needs a named contact "
+                    "target within 0.5-1.0 m"))
 
 
 def _verdict(issues, passed, extra=None):
@@ -961,6 +1308,7 @@ def lint_text(text):
     trace_id = _check_trace_id(fields, issues)
     skill_packs = _check_skill_packs(fields, issues)
     vector_summary = _check_vector_layers(text, issues)
+    _check_action_blocking(text, issues)
     passed = not any(i["severity"] == "error" for i in issues)
     return _verdict(issues, passed,
                     {"trace_id": trace_id,

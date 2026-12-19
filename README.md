@@ -140,6 +140,32 @@ vector_motion: {"layer": "subject", "mode": "absolute"}
 
 결과의 `vector_layers` 요약 필드: `{declared, dial, layer_count, edge_count, cycle_count, double_count}`.
 
+## Action blocking prompt lint (2026-12-19)
+
+〈좀비 대량 학살전〉 실사 포스트모템의 인물 고정·임의 이동 차단·근접 거리·
+물리 인과 3박자·사격 off-hand 고정·진영 분리 규칙을 프롬프트 산문에 적용하는
+린트다. 패턴에 걸릴 때만 발화해 기존 선언은 그대로 통과한다. 선택 `blocking: {json}`
+줄이 movements(이동 종류)나 cast off-hand 고정을 넘겨주면 그 교차·사격은 통과한다.
+
+```text
+blocking: {"movements": [{"actor": "sujin", "kind": "weave", "path": "front arc", "t_start": 1, "t_end": 2}], "cast": [{"id": "minsu", "faction": "ally", "off_hand": "off-hand tucked at chest"}]}
+```
+
+| Rule | Severity | Check |
+|---|---|---|
+| `blocking_prompt_weave` | error | 선언 없는 인물 교차·돌발 이동(`weaving past each other`, `darts behind`, `steps over`, `slides between`, `vaults over`, `crosses behind`) — `blocking.movements`에 같은 종류가 있으면 통과 |
+| `blocking_prompt_depth_plane` | warning | 2D 앞·뒤 평면 분할(`front=…, back=…`, `front row … back row`) — 3/4 사선 깊이 권장 |
+| `blocking_prompt_melee_range` | warning | 근접 동작(`krav maga`, `wrist twist`, `kick`, `slash` 등)에 접촉 거리 0.5~1.0m 선언이 없음 |
+| `blocking_prompt_friendly_fire` | warning | 아군 대면·결투 구도(`facing each other`, `duel`, `blade against blade`, 동료를 향한 사격) |
+| `blocking_prompt_exaggeration` | warning | 과장 트리거 단어(`orange sparks`, `sparks`, `spinning brass casing`, `bright muzzle flash`, `muzzle flash floods`, `erupts a blast`) — `black liquid splash`/`brief crisp muzzle pop`로 교체 |
+| `blocking_prompt_physics_causation` | error | 결과만 쓰는 넘어짐·밀림(`shove … flat/back`, `hurled backward`, `flung backward`, `drops low`, `ragdoll`, `knocked flat`)에 [접촉 부위 → 힘 방향 → 붕괴/회피 자세] 3박자가 없음 |
+| `blocking_prompt_offhand` | error | 사격 문장에 off-hand 고정(`two-handed pistol grip`, `off-hand tucked at chest/hip guard`)이 없음 / 잡기와 사격을 접촉 대상 없이 한 문장에 섞음 / 허공 잡기 |
+| `blocking_format` | error | `blocking:` 값이 JSON 객체가 아님 |
+
+구조화 선언(cast 레인·facing·faction, movements 경로·시각, contact 0.5~1.0m,
+causation 3박자, 진영 실루엣/색 대비)의 정밀 검사는 choreo `action_blocking.py`의
+`validate_blocking`이 맡는다. 어휘·가이드는 directingskill `action-blocking` 스킬.
+
 ## trace/1 — identity across the pipeline
 
 A declaration travels beat → shot → DSL → generated frame → check
@@ -204,8 +230,9 @@ used to connect records across stages or files.
 python3 test_canvaslint.py
 ```
 
-Measured on 2026-12-19: **73 tests, ALL PASS** (exit 0; the 59 pre-existing
-including trace/1 and skill packs + 14 vector layer lint tests). Coverage:
+Measured on 2026-12-19: **87 tests, ALL PASS** (exit 0; the 59 pre-existing
+including trace/1 and skill packs + 14 vector layer lint tests + 14 action
+blocking prompt lint tests). Coverage:
 a pass and a fail case for every rule above, the A/B one-variable
 check (one change / two changes / added field / identical /
 numeric-string equality), trace/1 (valid chain, missing-id warning,
@@ -215,7 +242,11 @@ repo), vector layer lint (cycle divergence blocked, dial-scaled
 cycle, background independent/parallax sign, axis_side conflict,
 anchor radius ceiling, palette shares, double count, affect reverse
 inference, unknown transfer/channel/layer/format, fixed anchor
-warning), and CLI behaviour (exit 0 on pass, exit 1 on fail, `--json`
+warning, dst_layer unpacking regression), action blocking prompt lint
+(weave blocked / allowed by declared movement, depth plane, melee range,
+friendly fire, exaggeration triggers, causation triad, off-hand pin /
+grapple+shoot mix / empty grab, blocking JSON format, full zombie text),
+and CLI behaviour (exit 0 on pass, exit 1 on fail, `--json`
 output shape on both).
 
 Example measured CLI run — a complete spec whose only problem is an

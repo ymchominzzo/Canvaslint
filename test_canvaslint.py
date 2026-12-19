@@ -758,6 +758,133 @@ class TestVectorLayers(unittest.TestCase):
         self.assertIn("vector_fixed_anchor_missing", rules(result))
         self.assertTrue(result["passed"])
 
+    def test_fixed_anchor_counts_layers_not_channels(self):
+        # Regression for the dst_layer unpacking bug: _v_parse_address returns
+        # (layer, channel, ok).  Five distinct destination CHANNELS spread over
+        # only two layers must not satisfy "every one of the 5 layers has an
+        # incoming edge".
+        text = self.text(
+            'vector_coupling: ' + self.coupling("camera.velocity", "subject.velocity", 0.1),
+            'vector_coupling: ' + self.coupling("camera.velocity", "subject.accel", 0.1),
+            'vector_coupling: ' + self.coupling("camera.velocity", "subject.facing", 0.1),
+            'vector_coupling: ' + self.coupling("camera.velocity", "style.intensity", 0.1),
+            'vector_coupling: ' + self.coupling("camera.velocity", "style.saturation", 0.1),
+        )
+        result = lint_text(text)
+        self.assertNotIn("vector_fixed_anchor_missing", rules(result))
+        self.assertTrue(result["passed"], result["issues"])
+
+
+class TestActionBlockingPrompt(unittest.TestCase):
+    """Action blocking prompt lint (2026-12-19, blocking_prompt_* rules)."""
+
+    @staticmethod
+    def action(text, extra=""):
+        return variant("action: raising a lantern", "action: " + text) + extra
+
+    def blocking_rules(self, result):
+        return [r for r in rules(result) if r.startswith("blocking_")]
+
+    def test_good_spec_has_no_blocking_issues(self):
+        self.assertEqual(self.blocking_rules(lint_text(GOOD)), [])
+
+    def test_weave_unannounced_is_error(self):
+        result = lint_text(self.action(
+            "the trio weaving past each other while sujin darts behind taeho"))
+        self.assertFalse(result["passed"])
+        self.assertIn("blocking_prompt_weave", rules(result))
+        self.assertEqual(
+            next(i for i in result["issues"]
+                 if i["rule"] == "blocking_prompt_weave")["severity"], "error")
+
+    def test_declared_movement_allows_weave(self):
+        decl = ('blocking: {"movements": [{"actor": "sujin", "kind": '
+                '"weave", "path": "front arc", "t_start": 1, "t_end": 2}]}\n')
+        result = lint_text(self.action("the trio weaving past each other", decl))
+        self.assertNotIn("blocking_prompt_weave", rules(result))
+        self.assertTrue(result["passed"], result["issues"])
+
+    def test_depth_plane_split_warns(self):
+        result = lint_text(self.action("front=three survivors, back=zombie horde"))
+        self.assertIn("blocking_prompt_depth_plane", rules(result))
+        self.assertTrue(result["passed"])  # warning only
+
+    def test_melee_range_warns_without_contact_distance(self):
+        result = lint_text(self.action("minsu twists a zombie's wrist krav maga style"))
+        self.assertIn("blocking_prompt_melee_range", rules(result))
+        self.assertTrue(result["passed"])
+        # contact distance declared -> clean
+        ok = lint_text(self.action(
+            "minsu twists a zombie's wrist krav maga style at 0.7 m contact"))
+        self.assertNotIn("blocking_prompt_melee_range", rules(ok))
+
+    def test_friendly_fire_warns(self):
+        result = lint_text(self.action("sujin and taeho standing facing each other"))
+        self.assertIn("blocking_prompt_friendly_fire", rules(result))
+
+    def test_exaggeration_triggers_warn(self):
+        result = lint_text(self.action(
+            "the blade scrapes orange sparks while a bright muzzle flash and "
+            "spinning brass casing fly off"))
+        got = rules(result)
+        self.assertEqual(got.count("blocking_prompt_exaggeration"), 3, got)
+        self.assertTrue(result["passed"])  # warning only
+
+    def test_physics_causation_triad(self):
+        bad = lint_text(self.action("taeho shoves the front rank flat"))
+        self.assertFalse(bad["passed"])
+        self.assertIn("blocking_prompt_physics_causation", rules(bad))
+        ok = lint_text(self.action(
+            "taeho drives his boot sole into the chest, force backward, and "
+            "the zombie collapses flat on its back"))
+        self.assertNotIn("blocking_prompt_physics_causation", rules(ok))
+
+    def test_offhand_pin_required_for_shooting(self):
+        bad = lint_text(self.action("minsu fires a point-blank pistol shot"))
+        self.assertFalse(bad["passed"])
+        self.assertIn("blocking_prompt_offhand", rules(bad))
+        ok = lint_text(self.action(
+            "minsu fires a compact 9mm pistol at the enemy, two-handed pistol grip"))
+        self.assertNotIn("blocking_prompt_offhand", rules(ok))
+        pin_decl = ('blocking: {"cast": [{"id": "minsu", "faction": "ally", '
+                    '"off_hand": "off-hand tucked at chest"}]}\n')
+        ok2 = lint_text(self.action("minsu fires a pistol shot at the enemy", pin_decl))
+        self.assertNotIn("blocking_prompt_offhand", rules(ok2))
+
+    def test_grapple_and_shoot_mixed_in_one_sentence(self):
+        result = lint_text(self.action(
+            "minsu twists the wrist and fires a point-blank shot, finger on "
+            "the grip"))
+        self.assertIn("blocking_prompt_offhand", rules(result))
+        self.assertFalse(result["passed"])
+
+    def test_empty_hand_grab_air(self):
+        result = lint_text(self.action("minsu reaches out and grabs at nothing"))
+        self.assertIn("blocking_prompt_offhand", rules(result))
+
+    def test_blocking_declaration_must_be_json(self):
+        result = lint_text(self.action("walking", "blocking: {not json\n"))
+        self.assertIn("blocking_format", rules(result))
+        self.assertFalse(result["passed"])
+
+    def test_zombie_prompt_text_full_scan(self):
+        zombie = (
+            "taeho sweeps his greatsword in a wide arc that throws orange sparks "
+            "off the wet asphalt, sujin ducks under the sweep and darts behind "
+            "his back, minsu steps over her low crouch, twists a zombie's wrist "
+            "krav maga style, elbows it and fires a point-blank pistol shot with "
+            "a bright muzzle flash and a spinning brass casing; trio weaving past "
+            "each other; taeho cross-guards his greatsword like a gladiator "
+            "shield to shove the front rank back")
+        result = lint_text(self.action(zombie))
+        self.assertFalse(result["passed"])
+        got = set(rules(result))
+        for expected in ("blocking_prompt_weave", "blocking_prompt_melee_range",
+                         "blocking_prompt_exaggeration",
+                         "blocking_prompt_physics_causation",
+                         "blocking_prompt_offhand"):
+            self.assertIn(expected, got)
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromModule(
