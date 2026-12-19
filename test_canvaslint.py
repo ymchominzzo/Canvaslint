@@ -523,6 +523,242 @@ class TestSkillPacks(unittest.TestCase):
         self.assertEqual(result["skill_packs"], {})
 
 
+class TestVectorLayers(unittest.TestCase):
+    """Vector layer declaration lint (2026-12-19 design, 5-6 sections)."""
+
+    @staticmethod
+    def text(*lines):
+        return GOOD + "\n".join(lines) + "\n"
+
+    @staticmethod
+    def coupling(src, dst, gain=0.5, lag=0, transfer="linear"):
+        return json.dumps({"from": src, "to": dst, "gain": gain,
+                           "lag_frames": lag, "transfer": transfer})
+
+    def test_vector_good_declaration_passes_clean(self):
+        text = self.text(
+            'vector_layers: {"dial": "realistic", "couplings": ['
+            + self.coupling("subject.velocity", "camera.velocity",
+                            0.65, 4, "spring") + ", "
+            + self.coupling("camera.velocity", "background.parallax",
+                            -0.8, 0, "linear") + "]}",
+            'vector_layer: {"name": "style", "anchor_radius": 0.35, '
+            '"palette_shares": [0.6, 0.3, 0.1]}',
+            'vector_layer: {"name": "camera", "anchor": '
+            '{"axis_side": 1}, "damping": 0.35}',
+            'vector_motion: {"layer": "subject", "mode": "absolute"}',
+        )
+        result = lint_text(text)
+        self.assertEqual(result["issues"], [])
+        self.assertTrue(result["passed"])
+        self.assertTrue(result["vector_layers"]["declared"])
+        self.assertEqual(result["vector_layers"]["edge_count"], 2)
+        self.assertEqual(result["vector_layers"]["layer_count"], 2)
+
+    def test_no_vector_lines_means_not_declared(self):
+        result = lint_text(GOOD)
+        self.assertEqual(result["issues"], [])
+        self.assertFalse(result["vector_layers"]["declared"])
+
+    def test_repeated_vector_labels_not_duplicate_field(self):
+        text = self.text(
+            'vector_layer: {"name": "style", "anchor_radius": 0.35}',
+            'vector_layer: {"name": "camera", "anchor": {"axis_side": 1}}',
+            'vector_coupling: ' + self.coupling("subject.velocity",
+                                                "camera.velocity", 0.5, 4, "spring"),
+            'vector_coupling: ' + self.coupling("camera.velocity",
+                                                "background.parallax", -0.8),
+        )
+        result = lint_text(text)
+        self.assertNotIn("duplicate_field", rules(result))
+        self.assertEqual(result["issues"], [])
+
+    def test_cycle_gain_sum_over_one_blocked(self):
+        text = self.text(
+            'vector_coupling: ' + self.coupling("subject.velocity", "camera.velocity", 0.8, 2),
+            'vector_coupling: ' + self.coupling("camera.velocity", "background.parallax", -0.7, 1),
+            'vector_coupling: ' + self.coupling("background.parallax", "style.intensity", 0.6, 1),
+            'vector_coupling: ' + self.coupling("style.intensity", "subject.velocity", 0.5, 1),
+        )
+        result = lint_text(text)
+        self.assertFalse(result["passed"])
+        self.assertIn("vector_cycle_divergence", rules(result))
+        # the acceptance case: cycle blocked by canvaslint
+        issue = next(i for i in result["issues"]
+                     if i["rule"] == "vector_cycle_divergence")
+        self.assertEqual(issue["severity"], "error")
+        self.assertIn("sum|gain|", issue["detail"])
+
+    def test_cycle_under_one_only_warns(self):
+        text = self.text(
+            'vector_coupling: ' + self.coupling("camera.velocity", "style.intensity", 0.3, 1),
+            'vector_coupling: ' + self.coupling("style.intensity", "camera.velocity", 0.3, 1),
+        )
+        result = lint_text(text)
+        self.assertTrue(result["passed"], result["issues"])
+        self.assertIn("vector_cycle", rules(result))
+        self.assertNotIn("vector_cycle_divergence", rules(result))
+
+    def test_dial_scaling_applies_to_cycle_lint(self):
+        text = self.text(
+            'vector_layers: {"dial": "cartoon"}',
+            'vector_coupling: ' + self.coupling("camera.velocity", "style.intensity", 0.3),
+            'vector_coupling: ' + self.coupling("style.intensity", "camera.velocity", 0.3),
+        )
+        result = lint_text(text)
+        self.assertFalse(result["passed"])
+        self.assertIn("vector_cycle_divergence", rules(result))
+
+    def test_background_independent_and_parallax_sign(self):
+        result = lint_text(self.text(
+            'vector_layer: {"name": "background", "independent": true}'))
+        self.assertFalse(result["passed"])
+        self.assertIn("vector_background_independent", rules(result))
+
+        result = lint_text(self.text(
+            'vector_coupling: ' + self.coupling("camera.velocity",
+                                                "background.parallax", 0.8)))
+        self.assertFalse(result["passed"])
+        self.assertIn("vector_parallax_sign", rules(result))
+
+        result = lint_text(self.text(
+            'vector_coupling: ' + self.coupling("subject.velocity",
+                                                "background.speed_near", -0.5)))
+        self.assertFalse(result["passed"])
+        self.assertIn("vector_background_independent", rules(result))
+
+        result = lint_text(self.text(
+            'vector_coupling: ' + self.coupling("camera.velocity",
+                                                "background.parallax", -0.8)))
+        self.assertTrue(result["passed"], result["issues"])
+
+    def test_camera_axis_side_conflict_and_target(self):
+        result = lint_text(self.text(
+            'vector_layer: {"name": "camera", "anchor": {"axis_side": 1}, '
+            '"axis_side": -1}'))
+        self.assertFalse(result["passed"])
+        self.assertIn("vector_axis_side_conflict", rules(result))
+
+        result = lint_text(self.text(
+            'vector_layer: {"name": "camera", "anchor": {"axis_side": 0}}'))
+        self.assertFalse(result["passed"])
+        self.assertIn("vector_axis_side_conflict", rules(result))
+
+        result = lint_text(self.text(
+            'vector_coupling: ' + self.coupling("affect.arousal",
+                                                "camera.axis_side", 0.1)))
+        self.assertTrue(result["passed"], result["issues"])
+        self.assertIn("vector_axis_side_target", rules(result))
+
+    def test_style_anchor_radius_lint(self):
+        result = lint_text(self.text(
+            'vector_layer: {"name": "style", "anchor_radius": 0.56}'))
+        self.assertFalse(result["passed"])
+        self.assertIn("vector_anchor_radius_exceeded", rules(result))
+
+        result = lint_text(self.text(
+            'vector_layer: {"name": "style", "anchor_radius": -0.1}'))
+        self.assertFalse(result["passed"])
+        self.assertIn("vector_anchor_radius_exceeded", rules(result))
+
+        result = lint_text(self.text(
+            'vector_layer: {"name": "style", "anchor_radius": null}'))
+        self.assertTrue(result["passed"], result["issues"])
+        self.assertIn("vector_style_anchor_missing", rules(result))
+
+        result = lint_text(self.text(
+            'vector_layer: {"name": "style", "palette_shares": [0.6, 0.3, 0.1]}'))
+        self.assertTrue(result["passed"], result["issues"])
+        self.assertIn("vector_style_anchor_missing", rules(result))
+
+        result = lint_text(self.text(
+            'vector_layer: {"name": "style", "anchor_radius": 0.35}'))
+        self.assertTrue(result["passed"], result["issues"])
+        self.assertNotIn("vector_style_anchor_missing", rules(result))
+
+    def test_palette_shares_lint(self):
+        result = lint_text(self.text(
+            'vector_layer: {"name": "style", "anchor_radius": 0.35, '
+            '"palette_shares": [0.5, 0.2]}'))
+        self.assertTrue(result["passed"], result["issues"])
+        self.assertIn("vector_palette_shares_sum", rules(result))
+
+        result = lint_text(self.text(
+            'vector_layer: {"name": "style", "anchor_radius": 0.35, '
+            '"palette_shares": [0.7, -0.1, 0.4]}'))
+        self.assertFalse(result["passed"])
+        self.assertIn("vector_palette_shares_invalid", rules(result))
+
+    def test_double_count_subject_and_camera_absolute(self):
+        # structured: both absolute -> blocked
+        result = lint_text(self.text(
+            'vector_motion: {"layer": "subject", "mode": "absolute"}',
+            'vector_motion: {"layer": "camera", "mode": "absolute"}'))
+        self.assertFalse(result["passed"])
+        self.assertIn("vector_double_count", rules(result))
+        self.assertTrue(result["vector_layers"]["double_count"])
+
+        # one absolute + one relative -> fine
+        result = lint_text(self.text(
+            'vector_motion: {"layer": "subject", "mode": "absolute"}',
+            'vector_motion: {"layer": "camera", "mode": "relative"}'))
+        self.assertTrue(result["passed"], result["issues"])
+        self.assertNotIn("vector_double_count", rules(result))
+
+        # vector_layers shorthand
+        result = lint_text(self.text(
+            'vector_layers: {"subject_motion": "absolute", '
+            '"camera_motion": "absolute"}'))
+        self.assertFalse(result["passed"])
+        self.assertIn("vector_double_count", rules(result))
+
+        # compiled marker phrases together in the text -> blocked
+        result = lint_text(self.text(
+            'note: 피사체 절대 운동(월드 기준): 돌진, 카메라 절대 운동(월드 기준): 트래킹'))
+        self.assertFalse(result["passed"])
+        self.assertIn("vector_double_count", rules(result))
+
+    def test_affect_reverse_inference_blocked(self):
+        result = lint_text(self.text(
+            'vector_coupling: ' + self.coupling("style.intensity",
+                                                "affect.arousal", 0.2)))
+        self.assertFalse(result["passed"])
+        self.assertIn("vector_affect_reverse_inference", rules(result))
+
+    def test_unknown_transfer_channel_layer_and_format(self):
+        result = lint_text(self.text(
+            'vector_coupling: ' + self.coupling("subject.velocity",
+                                                "camera.velocity", 0.5, 0, "magic")))
+        self.assertFalse(result["passed"])
+        self.assertIn("vector_transfer_unknown", rules(result))
+
+        result = lint_text(self.text(
+            'vector_coupling: ' + self.coupling("subject.nope", "camera.velocity")))
+        self.assertFalse(result["passed"])
+        self.assertIn("vector_channel_unknown", rules(result))
+
+        result = lint_text(self.text(
+            'vector_layer: {"name": "lighting", "anchor_radius": 0.2}'))
+        self.assertFalse(result["passed"])
+        self.assertIn("vector_layer_unknown", rules(result))
+
+        result = lint_text(self.text('vector_coupling: {not json'))
+        self.assertFalse(result["passed"])
+        self.assertIn("vector_format", rules(result))
+
+    def test_fixed_anchor_missing_warning(self):
+        result = lint_text(self.text(
+            'vector_coupling: ' + self.coupling("subject.velocity", "camera.velocity", 0.3),
+            'vector_coupling: ' + self.coupling("camera.velocity", "background.parallax", -0.5),
+            'vector_coupling: ' + self.coupling("background.parallax", "style.saturation", 0.2),
+            'vector_coupling: ' + self.coupling("subject.facing", "affect.dominance", 0.1),
+            'vector_coupling: ' + self.coupling("affect.dominance", "subject.facing", 0.1),
+        ))
+        # every one of the 5 layers has an incoming edge -> warning only
+        self.assertIn("vector_fixed_anchor_missing", rules(result))
+        self.assertTrue(result["passed"])
+
+
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromModule(
         sys.modules[__name__])

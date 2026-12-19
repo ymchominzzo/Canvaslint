@@ -104,6 +104,42 @@ reported but do not fail the lint.
 | `skill_packs_format` | error | A `skill_packs:` entry is not `<repo>@<40-hex commit sha>`, or a repo is listed twice. |
 | `skill_packs_unknown` | warning | A `skill_packs:` repo name is not one of the known packs (`worldskill`, `scenarioskill`, `characterskill`, `affectskill`, `directingskill`, `choreo`, `swordskill`, `danceskill`, `stillframe`, `canvaslint`, `framecheck`, `stillgen`) — probably a typo. |
 
+## Vector layer declaration lint (2026-12-19)
+
+스타일·배경·카메라 벡터 층 설계(`vector-layer-design-20261219.md`) 5–6절의 선언 린트다.
+`label: value` 줄 위에 JSON 값을 하는 `vector_*` 줄을 선택적으로 둔다(없으면 기존 린트만
+그대로 동작):
+
+```text
+vector_layers: {"dial": "cinematic", "couplings": [{"from": "subject.velocity", "to": "camera.velocity", "gain": 0.65, "lag_frames": 4, "transfer": "spring"}]}
+vector_layer: {"name": "style", "anchor_radius": 0.35, "palette_shares": [0.6, 0.3, 0.1]}
+vector_coupling: {"from": "camera.velocity", "to": "background.parallax", "gain": -0.8, "transfer": "linear"}
+vector_motion: {"layer": "subject", "mode": "absolute"}
+```
+
+채널 표(`VECTOR_CHANNELS`)는 choreo `vector_layers.py`의 51차원 표와 같다. 다이얼
+스케일(`VECTOR_DIALS`: realistic/cinematic/cartoon gain_scale 1.0/1.35/2.0)은 choreo와
+공유하는 가정값이며 순환 발산 판정에 반영된다. 반복되는 `vector_layer`/`vector_coupling`/
+`vector_motion` 줄은 `duplicate_field` 경고를 내지 않는다.
+
+| Rule | Severity | Check |
+|---|---|---|
+| `vector_cycle_divergence` | error | 결합 간선 그래프의 단순 순환에 대해 sum\|gain\| > 1 (다이얼 gain_scale 적용). 피드백 발산 위험 차단(설계 5.2·6.1). |
+| `vector_cycle` | warning | sum\|gain\| ≤ 1인 순환. 허용하나 지연이 있으면 진동 위험이 커진다. |
+| `vector_background_independent` | error | `background` 독립 층 선언(`independent: true` 또는 `parallax_source: independent`) 또는 비카메라 층이 시차 채널(`background.parallax`/`speed_*`)을 구동. |
+| `vector_parallax_sign` | error | `camera.* -> background.parallax` 간선 gain ≥ 0 — 시차 부호는 −카메라 방향이어야 한다. |
+| `vector_axis_side_conflict` | error | `camera.axis_side` 부호 충돌 또는 ±1 아닌 값. |
+| `vector_axis_side_target` | warning | `camera.axis_side`를 향하는 간선(고정 앵커라 투영이 매 프레임 복원). |
+| `vector_anchor_radius_exceeded` | error | `style.anchor_radius` > 0.5(가정 상한) 또는 음수. |
+| `vector_style_anchor_missing` | warning | `anchor_radius: null` 또는 `anchor_radius` 없는 style 층 선언 — 표류 상한 없음. |
+| `vector_palette_shares_invalid` / `vector_palette_shares_sum` | error / warning | 팔레트 비중 1–4개 비음수 숫자 아님 / 합 ≠ 1(투영이 합 1로 정규화). |
+| `vector_double_count` | error | 피사체 절대 운동과 카메라 절대 운동의 동시 선언(`vector_motion`, `vector_layers`의 `subject_motion`/`camera_motion`) 또는 텍스트에 `피사체 절대 운동`·`카메라 절대 운동` 문구가 동시에 존재(설계 5.3). |
+| `vector_affect_reverse_inference` | error | `style.* -> affect.*` 간선 — 스타일 강도를 감정 증거로 읽는 역추론 금지(설계 2·5.7). |
+| `vector_channel_unknown` / `vector_transfer_unknown` / `vector_gain_invalid` / `vector_lag_invalid` / `vector_layer_unknown` / `vector_format` | error | 주소(`layer.channel`)·채널명·transfer 5종(`linear`/`saturating`/`impulse_decay`/`spring`/`hold_step`)·gain·lag·층 이름·JSON 형식 검사. |
+| `vector_fixed_anchor_missing` | warning | 5개 층 모두 들어오는 간선이 있어 고정 앵커 층이 남지 않음(설계 5.5). |
+
+결과의 `vector_layers` 요약 필드: `{declared, dial, layer_count, edge_count, cycle_count, double_count}`.
+
 ## trace/1 — identity across the pipeline
 
 A declaration travels beat → shot → DSL → generated frame → check
@@ -168,13 +204,18 @@ used to connect records across stages or files.
 python3 test_canvaslint.py
 ```
 
-Measured on 2026-12-18: **58 tests, ALL PASS** (exit 0). Coverage:
+Measured on 2026-12-19: **73 tests, ALL PASS** (exit 0; the 59 pre-existing
+including trace/1 and skill packs + 14 vector layer lint tests). Coverage:
 a pass and a fail case for every rule above, the A/B one-variable
 check (one change / two changes / added field / identical /
 numeric-string equality), trace/1 (valid chain, missing-id warning,
 malformed ids, content-hash stability under whitespace/line shifts
 and drift on insertion, skill-pack parsing / bad hash / unknown
-repo), and CLI behaviour (exit 0 on pass, exit 1 on fail, `--json`
+repo), vector layer lint (cycle divergence blocked, dial-scaled
+cycle, background independent/parallax sign, axis_side conflict,
+anchor radius ceiling, palette shares, double count, affect reverse
+inference, unknown transfer/channel/layer/format, fixed anchor
+warning), and CLI behaviour (exit 0 on pass, exit 1 on fail, `--json`
 output shape on both).
 
 Example measured CLI run — a complete spec whose only problem is an
