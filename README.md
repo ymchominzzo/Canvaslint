@@ -27,6 +27,7 @@ CLI:
 ```sh
 python3 canvaslint.py <file>          # human-readable issues + PASS/FAIL
 python3 canvaslint.py <file> --json   # verdict/1 object (see Common schema)
+python3 canvaslint.py <file> --require-i2v   # missing I2V anchors -> error
 ```
 
 Exit code: `0` when the lint passes (warnings allowed), `1` when it
@@ -166,6 +167,38 @@ blocking: {"movements": [{"actor": "sujin", "kind": "weave", "path": "front arc"
 causation 3박자, 진영 실루엣/색 대비)의 정밀 검사는 choreo `action_blocking.py`의
 `validate_blocking`이 맡는다. 어휘·가이드는 directingskill `action-blocking` 스킬.
 
+## Beat trim & I2V anchor declaration lint (2026-12-20)
+
+레퍼런스 영상 4편 분석에서 나온 하네스 원칙 2가지를 영상 클립 선언에 적용하는
+린트다. 아래 라벨이 하나도 없으면 규칙이 발화하지 않아 기존 이미지 선언은 그대로
+통과한다. `lint_text(text, require_i2v=True)` 또는 CLI `--require-i2v`는 앵커 누락을
+경고가 아니라 오류로 올린다. 길이 기준(1.5~3.5초 유효 비트, 1.0~4.0초 권장 구간,
+0.5~8.0초 하드 범위)은 분석에서 나온 **가정값**이다.
+
+```text
+beat_window: [1.5, 3.5]              # [start_s, end_s] 유효 비트(후편집 트림 구간)
+start_frame: frames/s01_start.png    # stillgen 시작 프레임 (Flow Frames/Ingredients)
+character_refs: ["sheet-minsu.png", "sheet-taeho.png"]
+generation_mode: i2v                 # i2v|frames|ingredients ... t2v는 차단
+clip_duration: 8                     # 선택: 클립 길이 상한
+```
+
+| Rule | Severity | Check |
+|---|---|---|
+| `beat_window_format` | error | `beat_window`가 `[start_s, end_s]` JSON 목록·`{"start_s","end_s"}` 객체·`1.5-3.5`/`1.5~3.5` 텍스트가 아님 |
+| `beat_window_range` | error | `start < 0` 또는 `end <= start` |
+| `beat_window_bounds` | error | `clip_duration`(또는 `duration`) 선언 밖으로 창이 넘침 |
+| `beat_window_length` | error(0.5초 미만·8.0초 초과) / warning(1.0~4.0초 권장 밴드 밖) | 유효 비트 길이 — 이상 구간 1.5~3.5초 |
+| `i2v_t2v_blocked` | error | `generation_mode`가 T2V 단독(`t2v`, `text_to_video`, `text_only` 등) — `stillgen` `start_frame` + `character_refs`를 고정해 Flow Frames/Ingredients(I2V)로 렌더 |
+| `i2v_start_frame_empty` / `i2v_start_frame_format` | error | `start_frame`가 빈 값이거나 JSON 객체에 `ref`/`image`/`path`/`url`/`prompt`/`id`/`file` 중 비어 있지 않은 값이 없음 |
+| `i2v_character_refs_empty` / `i2v_character_refs_format` | error | `character_refs`가 빈 목록/빈 값이거나 형식 오류(사용 가능한 참조 0개) |
+| `i2v_start_frame_missing` / `i2v_character_refs_missing` | warning (기본) / error (`require_i2v=True`) | I2V 문맥(`start_frame`·`character_refs`·`beat_window`·`generation_mode` 중 하나라도 있거나 `require_i2v`)에서 앵커 누락 |
+| `beat_window_missing` | warning | I2V 앵커는 있는데 `beat_window`가 없어 후편집 트림 구간이 없음 |
+| `generation_mode_unknown` | warning | `generation_mode`가 알려진 값이 아님 |
+
+결과에는 `i2v_anchor` 요약(`start_frame`, `character_refs`, `beat_window`,
+`generation_mode`, `complete`, `in_scope`, `required`)이 실린다.
+
 ## trace/1 — identity across the pipeline
 
 A declaration travels beat → shot → DSL → generated frame → check
@@ -230,9 +263,9 @@ used to connect records across stages or files.
 python3 test_canvaslint.py
 ```
 
-Measured on 2026-12-19: **87 tests, ALL PASS** (exit 0; the 59 pre-existing
-including trace/1 and skill packs + 14 vector layer lint tests + 14 action
-blocking prompt lint tests). Coverage:
+Measured on 2026-12-20: **99 tests, ALL PASS** (exit 0; the 87 pre-existing
+(59 base + 14 vector layer lint + 14 action blocking prompt lint) + 12 beat
+trim & I2V anchor tests). Coverage:
 a pass and a fail case for every rule above, the A/B one-variable
 check (one change / two changes / added field / identical /
 numeric-string equality), trace/1 (valid chain, missing-id warning,
@@ -246,6 +279,11 @@ warning, dst_layer unpacking regression), action blocking prompt lint
 (weave blocked / allowed by declared movement, depth plane, melee range,
 friendly fire, exaggeration triggers, causation triad, off-hand pin /
 grapple+shoot mix / empty grab, blocking JSON format, full zombie text),
+beat trim & I2V anchor lint (legacy spec out of scope and clean, valid
+anchor passes, missing anchors warning by default and error with
+`require_i2v`, beat_window_missing, T2V blocked / unknown mode, accepted
+and malformed beat_window formats, range/bounds/length bands, start_frame
+empty/format, character_refs empty/format, CLI `--require-i2v`),
 and CLI behaviour (exit 0 on pass, exit 1 on fail, `--json`
 output shape on both).
 

@@ -122,13 +122,47 @@ hits; skipped when no trigger is present):
   pin (two-handed pistol grip / off-hand tucked at chest/hip guard), or
   grapple and shooting mixed in one sentence without a declared contact
   target, or grabbing empty air.
+
+Beat trim & I2V anchor declaration lint (2026-12-20, harness principles 1+3):
+optional video-clip lines declare the effective beat window and the pinned
+first frame / character references.  The rules are skipped when none of
+these labels is present (legacy image specs stay clean); ``require_i2v=True``
+turns missing anchors into errors.
+
+    beat_window: [1.5, 3.5]              # [start_s, end_s] effective beat
+    start_frame: frames/s01_start.png    # stillgen start frame (Flow Frames)
+    character_refs: ["sheet-minsu.png", "sheet-taeho.png"]
+    generation_mode: i2v                 # i2v | frames | ingredients; t2v blocked
+    clip_duration: 8                     # optional clip length bound
+
+- ``beat_window_format`` (error)          value is not [start_s, end_s]
+  (JSON list, {"start_s", "end_s"} object, or "1.5-3.5" / "1.5~3.5").
+- ``beat_window_range`` (error)           start < 0 or end <= start.
+- ``beat_window_bounds`` (error)          window extends past clip_duration.
+- ``beat_window_length`` (error <0.5 s or >8.0 s hard; warning outside the
+  1.0-4.0 s recommended band; ideal 1.5-3.5 s assumed values).
+- ``i2v_t2v_blocked`` (error)             generation_mode is T2V-only
+  (t2v / text_to_video / text_only ...).  Pin start_frame + character_refs
+  and render through Flow Frames/Ingredients (I2V) instead.
+- ``i2v_start_frame_empty`` / ``i2v_start_frame_format`` (error)
+  start_frame declared empty or malformed (JSON object without any of
+  ref/image/path/url/prompt/id).
+- ``i2v_character_refs_empty`` / ``i2v_character_refs_format`` (error)
+  character_refs declared empty / malformed / zero usable references.
+- ``i2v_start_frame_missing`` / ``i2v_character_refs_missing``
+  (warning by default in an I2V context; error when require_i2v=True).
+- ``beat_window_missing`` (warning)       I2V anchor declared without
+  beat_window (post-edit trim has nothing to cut to).
+- ``generation_mode_unknown`` (warning)   generation_mode not a known value.
 """
+
 
 from __future__ import annotations
 
 import argparse
 import hashlib
 import json
+import math
 import re
 import sys
 from pathlib import Path
@@ -137,7 +171,10 @@ __all__ = ["lint_text", "lint_file", "compare_ab", "parse_fields",
            "content_hash", "parse_trace_id", "parse_skill_packs",
            "FIVE_FIELDS", "METADATA_FIELDS", "MAX_WEIGHT",
            "TRACE_STAGES", "KNOWN_SKILL_PACKS",
-           "MAX_STYLE_ANCHOR_RADIUS", "VECTOR_TRANSFERS", "VECTOR_DIALS"]
+           "MAX_STYLE_ANCHOR_RADIUS", "VECTOR_TRANSFERS", "VECTOR_DIALS",
+           "BEAT_WINDOW_RECOMMENDED_LEN", "BEAT_WINDOW_WARN_LEN",
+           "BEAT_WINDOW_HARD_LEN", "I2V_GENERATION_MODES",
+           "T2V_GENERATION_MODES"]
 
 # The five prompt fields, in required order.
 FIVE_FIELDS = ["subject", "action", "setting", "style", "lighting"]
@@ -1274,6 +1311,279 @@ def _check_action_blocking(text, issues):
                     "target within 0.5-1.0 m"))
 
 
+# --- beat trim & I2V anchor declaration lint (2026-12-20) ----------------
+# Harness principles 1 (Beat Trim & Post-Cut) and 3 (Mandatory I2V Anchor).
+# Lengths are ASSUMED starting values from the 4-reference-video analysis
+# (2026-12-20): an effective beat is 1.5-3.5 s; outside 1.0-4.0 s warns.
+BEAT_WINDOW_RECOMMENDED_LEN = (1.5, 3.5)
+BEAT_WINDOW_WARN_LEN = (1.0, 4.0)
+BEAT_WINDOW_HARD_LEN = (0.5, 8.0)
+I2V_GENERATION_MODES = ("i2v", "frames", "ingredients", "image_to_video",
+                        "frames_ingredients", "f_i")
+T2V_GENERATION_MODES = ("t2v", "text_to_video", "text2video", "text_only",
+                        "text-only", "t2v_only", "text_only_t2v")
+_I2V_TRIGGER_LABELS = ("start_frame", "character_refs", "beat_window",
+                       "generation_mode", "i2v_mode")
+_START_FRAME_KEYS = ("ref", "image", "path", "url", "prompt", "id", "file")
+
+
+def _bw_number(value):
+    """Finite int/float (bools are not numbers here)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    value = float(value)
+    return value if math.isfinite(value) else None
+
+
+def parse_beat_window(value):
+    """Parse ``beat_window`` -> ``((start_s, end_s), None)`` or ``(None, error)``.
+
+    Accepted forms: JSON list ``[start_s, end_s]``, JSON object
+    ``{"start_s": a, "end_s": b}`` (or ``start``/``end``), and plain
+    ``"1.5-3.5"`` / ``"1.5~3.5"`` / ``"1.5, 3.5"`` text.
+    """
+    text = str(value).strip()
+    if not text:
+        return None, "beat_window is empty; give [start_s, end_s]"
+    data = None
+    parsed_json = True
+    try:
+        data = json.loads(text)
+    except (ValueError, TypeError):
+        parsed_json = False
+    if parsed_json:
+        if isinstance(data, list) and len(data) == 2:
+            start, end = _bw_number(data[0]), _bw_number(data[1])
+        elif isinstance(data, dict):
+            s_raw = data.get("start_s", data.get("start"))
+            e_raw = data.get("end_s", data.get("end"))
+            start, end = _bw_number(s_raw), _bw_number(e_raw)
+        else:
+            return None, ("beat_window must be [start_s, end_s] or "
+                          "{\"start_s\": a, \"end_s\": b}")
+        if start is None or end is None:
+            return None, "beat_window start_s/end_s must be finite numbers"
+        return (start, end), None
+    m = re.fullmatch(
+        r"\s*([0-9]+(?:\.[0-9]+)?)\s*(?:-|~|–|,|to)\s*"
+        r"([0-9]+(?:\.[0-9]+)?)\s*(?:s|sec|secs|seconds)?\s*", text, re.I)
+    if m:
+        return (float(m.group(1)), float(m.group(2))), None
+    return None, ("beat_window must be JSON [start_s, end_s] (e.g. "
+                  "[1.5, 3.5]) or 'start-end' seconds")
+
+
+def parse_character_refs(value):
+    """Parse ``character_refs`` -> ``(refs, None)`` or ``(None, error)``.
+
+    One or more references: JSON list (strings or objects) or a comma /
+    semicolon separated list of non-empty strings.
+    """
+    text = str(value).strip()
+    if not text:
+        return None, "character_refs is empty; list at least one reference"
+    refs = None
+    if text.startswith("[") or text.startswith("{"):
+        try:
+            data = json.loads(text)
+        except (ValueError, TypeError) as exc:
+            return None, f"character_refs is not valid JSON: {exc}"
+        if isinstance(data, dict):
+            data = [data]
+        if not isinstance(data, list):
+            return None, "character_refs must be a list of references"
+        refs = data
+    else:
+        refs = [p.strip() for p in re.split(r"[,;]", text) if p.strip()]
+    if not refs:
+        return None, "character_refs is empty; list at least one reference"
+    clean = []
+    for i, ref in enumerate(refs):
+        if isinstance(ref, str):
+            if not ref.strip():
+                return None, f"character_refs[{i}] is empty"
+            clean.append(ref.strip())
+        elif isinstance(ref, dict):
+            usable = any(isinstance(v, str) and v.strip()
+                         for k, v in ref.items()
+                         if k in _START_FRAME_KEYS)
+            if not usable:
+                return None, (f"character_refs[{i}] object has no non-empty "
+                              f"one of {', '.join(_START_FRAME_KEYS)}")
+            clean.append(ref)
+        else:
+            return None, f"character_refs[{i}] must be a string or object"
+    return clean, None
+
+
+def _check_i2v_anchor(fields, issues, require_i2v=False):
+    """Beat window validity + I2V anchor (start_frame/character_refs).
+
+    Returns a summary dict for the verdict's ``i2v_anchor`` block.
+    Rules only fire when an I2V / beat-window label is present, or when
+    ``require_i2v`` is set, so legacy image declarations stay issue-free.
+    """
+    summary = {"required": bool(require_i2v), "in_scope": False,
+               "start_frame": None, "character_refs": None,
+               "beat_window": None, "generation_mode": None,
+               "complete": False}
+    mode = None
+    if "generation_mode" in fields:
+        raw_mode, mode_line = fields["generation_mode"]
+        mode = raw_mode.strip().lower() or None
+        summary["generation_mode"] = mode
+        if mode in T2V_GENERATION_MODES:
+            issues.append(_issue(
+                "i2v_t2v_blocked", "error", mode_line,
+                f"generation_mode '{mode}' is text-to-video only: T2V-only "
+                "generation is blocked — pin a stillgen start_frame and "
+                "character_refs, then render through Flow Frames/Ingredients "
+                "(I2V)"))
+        elif mode not in I2V_GENERATION_MODES:
+            issues.append(_issue(
+                "generation_mode_unknown", "warning", mode_line,
+                f"generation_mode '{mode}' is not a known value "
+                f"({', '.join(I2V_GENERATION_MODES)} | "
+                f"{', '.join(T2V_GENERATION_MODES)})"))
+
+    # ---- beat_window
+    if "beat_window" in fields:
+        raw_bw, bw_line = fields["beat_window"]
+        window, err = parse_beat_window(raw_bw)
+        if err:
+            issues.append(_issue("beat_window_format", "error", bw_line, err))
+        else:
+            start, end = window
+            if start < 0 or end <= start:
+                issues.append(_issue(
+                    "beat_window_range", "error", bw_line,
+                    f"beat_window [{start:g}, {end:g}] needs 0 <= start_s < "
+                    "end_s"))
+            else:
+                dur = end - start
+                summary["beat_window"] = {
+                    "start_s": start, "end_s": end,
+                    "duration_s": round(dur, 3),
+                    "in_recommended_band": (
+                        BEAT_WINDOW_RECOMMENDED_LEN[0] <= dur
+                        <= BEAT_WINDOW_RECOMMENDED_LEN[1]),
+                }
+                if dur < BEAT_WINDOW_HARD_LEN[0] or dur > BEAT_WINDOW_HARD_LEN[1]:
+                    issues.append(_issue(
+                        "beat_window_length", "error", bw_line,
+                        f"beat_window length {dur:.2f}s is outside the hard "
+                        f"trim range {BEAT_WINDOW_HARD_LEN[0]:g}-{BEAT_WINDOW_HARD_LEN[1]:g}s"
+                        f" (recommended effective beat "
+                        f"{BEAT_WINDOW_RECOMMENDED_LEN[0]:g}-{BEAT_WINDOW_RECOMMENDED_LEN[1]:g}s)"))
+                elif dur < BEAT_WINDOW_WARN_LEN[0] or dur > BEAT_WINDOW_WARN_LEN[1]:
+                    issues.append(_issue(
+                        "beat_window_length", "warning", bw_line,
+                        f"beat_window length {dur:.2f}s is outside the "
+                        f"{BEAT_WINDOW_WARN_LEN[0]:g}-{BEAT_WINDOW_WARN_LEN[1]:g}s "
+                        "recommended band: trim to the effective beat "
+                        f"{BEAT_WINDOW_RECOMMENDED_LEN[0]:g}-{BEAT_WINDOW_RECOMMENDED_LEN[1]:g}s"))
+                clip_dur = None
+                for key in ("clip_duration", "duration"):
+                    if key in fields:
+                        try:
+                            clip_dur = float(str(fields[key][0]).strip())
+                        except ValueError:
+                            clip_dur = None
+                        if clip_dur is not None and math.isfinite(clip_dur):
+                            break
+                        clip_dur = None
+                if clip_dur is not None and (end > clip_dur or start >= clip_dur):
+                    issues.append(_issue(
+                        "beat_window_bounds", "error", bw_line,
+                        f"beat_window [{start:g}, {end:g}] extends past the "
+                        f"clip_duration {clip_dur:g}s"))
+
+    # ---- start_frame / character_refs
+    start_ok = False
+    refs_ok = False
+    if "start_frame" in fields:
+        raw_sf, sf_line = fields["start_frame"]
+        sf_text = raw_sf.strip()
+        if not sf_text:
+            issues.append(_issue(
+                "i2v_start_frame_empty", "error", sf_line,
+                "start_frame is declared empty: give the stillgen start "
+                "frame path/URL (or a JSON object with ref/image/path/url/prompt)"))
+        elif sf_text.startswith("{"):
+            try:
+                data = json.loads(sf_text)
+            except (ValueError, TypeError) as exc:
+                issues.append(_issue(
+                    "i2v_start_frame_format", "error", sf_line,
+                    f"start_frame is not valid JSON: {exc}"))
+                data = None
+            if data is not None:
+                usable = isinstance(data, dict) and any(
+                    isinstance(v, str) and v.strip()
+                    for k, v in data.items() if k in _START_FRAME_KEYS)
+                if usable:
+                    start_ok = True
+                    summary["start_frame"] = sf_text
+                else:
+                    issues.append(_issue(
+                        "i2v_start_frame_format", "error", sf_line,
+                        "start_frame object needs a non-empty one of "
+                        f"{', '.join(_START_FRAME_KEYS)}"))
+        elif sf_text.startswith("["):
+            issues.append(_issue(
+                "i2v_start_frame_format", "error", sf_line,
+                "start_frame must be one frame reference (string or object), "
+                "not a list"))
+        else:
+            start_ok = True
+            summary["start_frame"] = sf_text
+    if "character_refs" in fields:
+        raw_cr, cr_line = fields["character_refs"]
+        if not raw_cr.strip():
+            issues.append(_issue(
+                "i2v_character_refs_empty", "error", cr_line,
+                "character_refs is declared empty: list at least one "
+                "character reference (character sheet / identity reference)"))
+        else:
+            refs, err = parse_character_refs(raw_cr)
+            if err:
+                rule = ("i2v_character_refs_empty"
+                        if err.startswith("character_refs is empty")
+                        else "i2v_character_refs_format")
+                issues.append(_issue(rule, "error", cr_line, err))
+            else:
+                refs_ok = True
+                summary["character_refs"] = refs
+    summary["complete"] = bool(start_ok and refs_ok)
+
+    # ---- scope: any I2V / beat-window label present, or require_i2v
+    in_scope = bool(require_i2v) or any(lbl in fields
+                                        for lbl in _I2V_TRIGGER_LABELS)
+    summary["in_scope"] = in_scope
+    if in_scope:
+        sev = "error" if require_i2v else "warning"
+        if "start_frame" not in fields:
+            issues.append(_issue(
+                "i2v_start_frame_missing", sev, None,
+                "no start_frame: text-only (T2V) generation is not the "
+                "default — render a stillgen start frame image first and pin "
+                "it through Flow Frames/Ingredients (I2V)"))
+        if "character_refs" not in fields:
+            issues.append(_issue(
+                "i2v_character_refs_missing", sev, None,
+                "no character_refs: pin the character sheet / identity "
+                "references (character_refs) so outfits and weapons do not "
+                "drift between cuts"))
+        if "beat_window" not in fields:
+            issues.append(_issue(
+                "beat_window_missing", "warning", None,
+                "no beat_window: an 8 s Flow clip is raw material — declare "
+                "[start_s, end_s] of the effective beat "
+                f"({BEAT_WINDOW_RECOMMENDED_LEN[0]:g}-{BEAT_WINDOW_RECOMMENDED_LEN[1]:g}s) "
+                "for post-edit trim"))
+    return summary
+
+
 def _verdict(issues, passed, extra=None):
     lint = [{"rule": i["rule"], "ok": False, "severity": i["severity"],
              "detail": i["detail"], "line": i["line"]} for i in issues]
@@ -1288,8 +1598,12 @@ def _verdict(issues, passed, extra=None):
     return result
 
 
-def lint_text(text):
-    """Lint one prompt/spec declaration. Returns the result dict."""
+def lint_text(text, require_i2v=False):
+    """Lint one prompt/spec declaration. Returns the result dict.
+
+    ``require_i2v=True`` makes missing start_frame / character_refs I2V
+    anchors errors instead of warnings (default keeps legacy tolerance).
+    """
     fields, duplicates = parse_fields(text)
     issues = []
     for label, line in duplicates:
@@ -1309,16 +1623,19 @@ def lint_text(text):
     skill_packs = _check_skill_packs(fields, issues)
     vector_summary = _check_vector_layers(text, issues)
     _check_action_blocking(text, issues)
+    i2v_summary = _check_i2v_anchor(fields, issues, require_i2v=require_i2v)
     passed = not any(i["severity"] == "error" for i in issues)
     return _verdict(issues, passed,
                     {"trace_id": trace_id,
                      "content_hash": content_hash(text),
                      "skill_packs": skill_packs,
-                     "vector_layers": vector_summary})
+                     "vector_layers": vector_summary,
+                     "i2v_anchor": i2v_summary})
 
 
-def lint_file(path):
-    return lint_text(Path(path).read_text(encoding="utf-8"))
+def lint_file(path, require_i2v=False):
+    return lint_text(Path(path).read_text(encoding="utf-8"),
+                     require_i2v=require_i2v)
 
 
 def _normalise(value):
@@ -1362,10 +1679,13 @@ def main(argv=None):
     parser.add_argument("file", help="prompt/spec text file to lint")
     parser.add_argument("--json", action="store_true",
                         help="emit the result as JSON")
+    parser.add_argument("--require-i2v", action="store_true",
+                        help="treat missing start_frame/character_refs I2V "
+                             "anchors as errors (default: warning)")
     args = parser.parse_args(argv)
 
     try:
-        result = lint_file(args.file)
+        result = lint_file(args.file, require_i2v=args.require_i2v)
     except OSError as exc:
         print(f"canvaslint: cannot read {args.file}: {exc}",
               file=sys.stderr)

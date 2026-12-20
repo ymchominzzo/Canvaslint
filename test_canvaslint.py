@@ -886,6 +886,197 @@ class TestActionBlockingPrompt(unittest.TestCase):
             self.assertIn(expected, got)
 
 
+class TestBeatWindowAndI2VAnchor(unittest.TestCase):
+    """Beat trim & I2V anchor lint (2026-12-20, harness principles 1+3)."""
+
+    I2V_DECL = (
+        "beat_window: [1.5, 3.5]\n"
+        "start_frame: frames/s01_start.png\n"
+        'character_refs: ["sheet-minsu.png", "sheet-taeho.png"]\n'
+        "generation_mode: i2v\n"
+        "clip_duration: 8\n"
+    )
+
+    def i2v_rules(self, result):
+        return [r for r in rules(result)
+                if r.startswith(("beat_window", "i2v_", "generation_mode"))]
+
+    def test_legacy_spec_is_out_of_scope_and_clean(self):
+        result = lint_text(GOOD)
+        self.assertEqual(self.i2v_rules(result), [])
+        self.assertEqual(result["issues"], [])
+        self.assertFalse(result["i2v_anchor"]["in_scope"])
+        self.assertTrue(result["passed"])
+
+    def test_valid_i2v_declaration_passes_clean(self):
+        result = lint_text(GOOD + self.I2V_DECL)
+        self.assertEqual(result["issues"], [])
+        self.assertTrue(result["passed"])
+        anchor = result["i2v_anchor"]
+        self.assertTrue(anchor["in_scope"])
+        self.assertTrue(anchor["complete"])
+        self.assertEqual(anchor["start_frame"], "frames/s01_start.png")
+        self.assertEqual(anchor["character_refs"],
+                         ["sheet-minsu.png", "sheet-taeho.png"])
+        self.assertEqual(anchor["beat_window"]["duration_s"], 2.0)
+        self.assertTrue(anchor["beat_window"]["in_recommended_band"])
+
+    def test_missing_anchors_warn_by_default_and_error_when_required(self):
+        # in-scope via beat_window only -> anchor gaps are warnings
+        result = lint_text(GOOD + "beat_window: [1.5, 3.5]\n")
+        got = rules(result)
+        self.assertIn("i2v_start_frame_missing", got)
+        self.assertIn("i2v_character_refs_missing", got)
+        self.assertNotIn("beat_window_missing", got)
+        self.assertTrue(result["passed"])
+        self.assertFalse(result["i2v_anchor"]["complete"])
+        for issue in result["issues"]:
+            if issue["rule"].startswith("i2v_"):
+                self.assertEqual(issue["severity"], "warning")
+        # require_i2v=True turns the same gaps into errors
+        strict = lint_text(GOOD, require_i2v=True)
+        self.assertFalse(strict["passed"])
+        err = {i["rule"]: i["severity"] for i in strict["issues"]}
+        self.assertEqual(err.get("i2v_start_frame_missing"), "error")
+        self.assertEqual(err.get("i2v_character_refs_missing"), "error")
+        self.assertEqual(err.get("beat_window_missing"), "warning")
+        self.assertTrue(strict["i2v_anchor"]["required"])
+        # strict with a complete anchor set passes
+        ok = lint_text(GOOD + self.I2V_DECL, require_i2v=True)
+        self.assertTrue(ok["passed"], ok["issues"])
+        self.assertEqual(self.i2v_rules(ok), [])
+
+    def test_i2v_anchor_without_beat_window_warns(self):
+        decl = ("start_frame: frames/s01_start.png\n"
+                'character_refs: ["sheet-minsu.png"]\n')
+        result = lint_text(GOOD + decl)
+        self.assertIn("beat_window_missing", rules(result))
+        self.assertTrue(result["passed"])  # warning only
+        self.assertTrue(result["i2v_anchor"]["complete"])
+
+    def test_t2v_only_generation_is_blocked(self):
+        for mode in ("t2v", "text_to_video", "text-only", "T2V"):
+            result = lint_text(GOOD + f"generation_mode: {mode}\n")
+            self.assertFalse(result["passed"], mode)
+            self.assertIn("i2v_t2v_blocked", rules(result), mode)
+        ok = lint_text(GOOD + self.I2V_DECL)
+        self.assertNotIn("i2v_t2v_blocked", rules(ok))
+        unknown = lint_text(GOOD + "generation_mode: magic\n")
+        self.assertIn("generation_mode_unknown", rules(unknown))
+        self.assertTrue(unknown["passed"])  # warning only
+
+    def test_beat_window_formats_accepted(self):
+        for value in ('[1.5, 3.5]', '{"start_s": 1.5, "end_s": 3.5}',
+                      '1.5-3.5', '1.5~3.5', '1.5, 3.5'):
+            text = (GOOD + "start_frame: frames/a.png\n"
+                    'character_refs: ["sheet.png"]\n'
+                    f"beat_window: {value}\n")
+            result = lint_text(text)
+            self.assertEqual(self.i2v_rules(result), [], value)
+            self.assertEqual(result["i2v_anchor"]["beat_window"]["start_s"], 1.5)
+            self.assertEqual(result["i2v_anchor"]["beat_window"]["end_s"], 3.5)
+
+    def test_beat_window_malformed_is_error(self):
+        for value in ('not-a-window', '[1.5]', '{"start_s": "a", "end_s": 3}',
+                      '[]', 'abc-3'):
+            text = GOOD + f"beat_window: {value}\n"
+            result = lint_text(text)
+            self.assertIn("beat_window_format", rules(result), value)
+            self.assertFalse(result["passed"], value)
+
+    def test_beat_window_range_and_bounds(self):
+        bad = lint_text(GOOD + "beat_window: [-1, 2]\n")
+        self.assertIn("beat_window_range", rules(bad))
+        rev = lint_text(GOOD + "beat_window: [3.5, 1.5]\n")
+        self.assertIn("beat_window_range", rules(rev))
+        self.assertFalse(rev["passed"])
+        over = lint_text(GOOD + "beat_window: [6.5, 8.5]\nclip_duration: 8\n")
+        self.assertIn("beat_window_bounds", rules(over))
+        self.assertFalse(over["passed"])
+
+    def test_beat_window_length_bands(self):
+        # ideal 1.5-3.5: clean
+        ok = lint_text(GOOD + "beat_window: [2, 4]\n")
+        self.assertNotIn("beat_window_length", rules(ok))
+        # 1.0-4.0 recommended band edge but outside ideal -> clean, flagged
+        edge = lint_text(GOOD + "beat_window: [0.5, 1.5]\n")
+        self.assertNotIn("beat_window_length", rules(edge))
+        self.assertFalse(
+            edge["i2v_anchor"]["beat_window"]["in_recommended_band"])
+        # outside 1.0-4.0 -> warning (still passes)
+        warn = lint_text(GOOD + "beat_window: [0, 0.8]\n")
+        self.assertIn("beat_window_length", rules(warn))
+        sev = next(i["severity"] for i in warn["issues"]
+                   if i["rule"] == "beat_window_length")
+        self.assertEqual(sev, "warning")
+        self.assertTrue(warn["passed"])
+        # outside hard 0.5-8.0 -> error
+        for value in ('[0, 0.3]', '[0, 8.5]'):
+            hard = lint_text(GOOD + f"beat_window: {value}\n")
+            self.assertIn("beat_window_length", rules(hard), value)
+            sev = next(i["severity"] for i in hard["issues"]
+                       if i["rule"] == "beat_window_length")
+            self.assertEqual(sev, "error", value)
+            self.assertFalse(hard["passed"], value)
+
+    def test_start_frame_empty_or_malformed(self):
+        empty = lint_text(GOOD + "start_frame:\ncharacter_refs: [\"a.png\"]\n")
+        self.assertIn("i2v_start_frame_empty", rules(empty))
+        self.assertFalse(empty["passed"])
+        bad_obj = lint_text(
+            GOOD + 'start_frame: {"foo": "bar"}\ncharacter_refs: ["a.png"]\n')
+        self.assertIn("i2v_start_frame_format", rules(bad_obj))
+        bad_json = lint_text(
+            GOOD + "start_frame: {not json\ncharacter_refs: [\"a.png\"]\n")
+        self.assertIn("i2v_start_frame_format", rules(bad_json))
+        # object form with a known key is accepted
+        ok = lint_text(
+            GOOD + 'start_frame: {"ref": "frames/a.png", "prompt": "wide"}\n'
+            'character_refs: ["a.png"]\nbeat_window: [1.5, 3.5]\n')
+        self.assertEqual(self.i2v_rules(ok), [])
+        self.assertTrue(ok["passed"], ok["issues"])
+
+    def test_character_refs_empty_or_malformed(self):
+        empty = lint_text(GOOD + "start_frame: f.png\ncharacter_refs: []\n")
+        self.assertIn("i2v_character_refs_empty", rules(empty))
+        self.assertFalse(empty["passed"])
+        blank = lint_text(GOOD + "start_frame: f.png\ncharacter_refs:\n")
+        self.assertIn("i2v_character_refs_empty", rules(blank))
+        bad = lint_text(
+            GOOD + 'start_frame: f.png\ncharacter_refs: [""]\n')
+        self.assertIn("i2v_character_refs_format", rules(bad))
+        bad_json = lint_text(
+            GOOD + "start_frame: f.png\ncharacter_refs: [not json\n")
+        self.assertIn("i2v_character_refs_format", rules(bad_json))
+        # comma-separated plain list and object entries accepted
+        ok = lint_text(
+            GOOD + "start_frame: f.png\ncharacter_refs: minsu.png, taeho.png\n"
+            "beat_window: [1.5, 3.5]\n")
+        self.assertEqual(ok["i2v_anchor"]["character_refs"],
+                         ["minsu.png", "taeho.png"])
+        ok2 = lint_text(
+            GOOD + "start_frame: f.png\n"
+            'character_refs: [{"ref": "sheet.png", "role": "identity"}]\n'
+            "beat_window: [1.5, 3.5]\n")
+        self.assertEqual(self.i2v_rules(ok2), [])
+        self.assertTrue(ok2["passed"], ok2["issues"])
+
+    def test_cli_require_i2v_flag(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "spec.txt"
+            path.write_text(GOOD, encoding="utf-8")
+            warn = subprocess.run([sys.executable, "canvaslint.py", str(path),
+                                   "--json"], capture_output=True, text=True)
+            self.assertEqual(warn.returncode, 0, warn.stderr)
+            strict = subprocess.run([sys.executable, "canvaslint.py", str(path),
+                                     "--require-i2v", "--json"],
+                                    capture_output=True, text=True)
+            self.assertEqual(strict.returncode, 1, strict.stderr)
+            data = json.loads(strict.stdout)
+            self.assertIn("i2v_start_frame_missing", rules(data))
+            self.assertTrue(data["i2v_anchor"]["required"])
+
+
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromModule(
         sys.modules[__name__])
